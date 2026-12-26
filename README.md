@@ -10,10 +10,13 @@ repo you own, and Obsidian keeps working exactly as before.
 
 ## What it does
 
-- **Write anywhere.** Edit notes in markdown with list continuation, `[[link]]` suggestions and
-  a formatting bar on your phone. Tick tasks straight from reading view. Create, rename and delete
-  notes, drag files and folders around the sidebar (every link to them keeps working), and open
-  today's note in your vault's own daily format.
+- **Write anywhere.** Notes open ready to type, with light markdown highlighting, list
+  continuation, `[[link]]` suggestions, auto-closing brackets and `**`, and a formatting bar on
+  your phone. Paste a URL over text to make a link, or `Ctrl+click` a link to follow it. Add a
+  line to today's note straight from the home screen, or long-press the installed app for
+  shortcuts to Today and Capture. Create, rename and delete notes, drag files and folders around
+  the sidebar (every link to them keeps working), and open today's note in your vault's own
+  daily format.
 - **Safe with Obsidian.** Changes are saved on your device instantly and committed to GitHub a
   few seconds later. If Obsidian changed the same note meanwhile, both edits are merged; if you
   both changed the same lines, yours is kept and theirs is saved next to it. Nothing is lost.
@@ -22,7 +25,7 @@ repo you own, and Obsidian keeps working exactly as before.
   and writing; edits sync when you're back.
 - **Reads Obsidian like Obsidian.** Wikilinks and aliases, embedded notes and images, callouts,
   tasks (including custom states), tags, highlights, math, code, properties and backlinks.
-- **Find anything.** Jump to a note with `⌘K`, search every word with `/`, filter by `#tag`.
+- **Find anything.** Jump to a note with `⌘O`, search every word with `/`, filter by `#tag`.
 - **Your folders, as they are.** The sidebar mirrors the vault's folders, with a filter that
   matches as you type.
 - **Private by design.** Your token stays in your browser and only ever talks to

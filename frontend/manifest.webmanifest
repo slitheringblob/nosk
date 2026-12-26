@@ -8,6 +8,41 @@
     "background_color": "#06070b",
     "theme_color": "#06070b",
     "icons": [
-        { "src": "assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+        {
+            "src": "assets/icon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any maskable"
+        }
+    ],
+    "shortcuts": [
+        {
+            "name": "Today's note",
+            "short_name": "Today",
+            "description": "Open today's daily note, ready to type",
+            "url": "./#/today",
+            "icons": [
+                {
+                    "src": "assets/icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable"
+                }
+            ]
+        },
+        {
+            "name": "Capture",
+            "short_name": "Capture",
+            "description": "Add a line to today's note",
+            "url": "./#/capture",
+            "icons": [
+                {
+                    "src": "assets/icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable"
+                }
+            ]
+        }
     ]
 }

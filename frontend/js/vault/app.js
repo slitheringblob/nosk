@@ -103,6 +103,15 @@ export function relativePath(from, to) {
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+/** A mouse or trackpad (not a phone): focusing a text box won't pop up a keyboard. */
+const finePointer = () => typeof matchMedia === 'function' && matchMedia('(hover: hover) and (pointer: fine)').matches;
+function prefersReading() {
+    try {
+        return localStorage.getItem('nosk.openIn') === 'read';
+    } catch {
+        return false;
+    }
+}
 const parentOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 
 /** A vault path for a non-note file (keeps its extension), or throw with a readable reason. */
@@ -212,7 +221,28 @@ export function parseRoute(hash) {
     if (folder) return { name: 'folder', path: safeDecode(folder[1]) };
     const tag = route.match(/^\/tag\/(.+)$/);
     if (tag) return { name: 'tag', tag: safeDecode(tag[1]) };
+    if (route === '/today') return { name: 'today' };
+    if (route === '/capture') return { name: 'capture' };
     return { name: 'home' };
+}
+
+const OPEN_IN_KEY = 'nosk.openIn';
+
+/** How a captured line lands in today's note: "- text", or a task for "[] text". */
+export function captureLine(input) {
+    const text = String(input || '').trim();
+    const task = text.match(/^\[\s?\]\s*(.*)$/);
+    if (task) return `- [ ] ${task[1]}`;
+    if (/^(?:[-*+]|\d+[.)])\s|^#{1,6}\s|^>/.test(text)) return text;
+    return `- ${text}`;
+}
+
+/** Where Obsidian puts new notes (Settings → Files and links), from .obsidian/app.json. */
+export function newNoteFolder(fromPath, appConfig = {}) {
+    const where = appConfig?.newFileLocation;
+    if (where === 'current') return fromPath?.includes('/') ? fromPath.slice(0, fromPath.lastIndexOf('/')) : '';
+    if (where === 'folder') return String(appConfig.newFileFolderPath || '').replace(/^\/+|\/+$/g, '');
+    return '';
 }
 
 function safeDecode(value) {
@@ -475,6 +505,8 @@ class VaultApp {
             this.route();
         });
         document.addEventListener('keydown', (event) => {
+            // The editor handles its own shortcuts (Ctrl/⌘+K makes a link there, S saves).
+            if (event.defaultPrevented) return;
             const key = event.key.toLowerCase();
             if (modKey(event) && !event.shiftKey && (key === 'k' || key === 'o')) {
                 event.preventDefault();
@@ -669,6 +701,16 @@ class VaultApp {
     async route({ keepScroll = false } = {}) {
         const route = parseRoute(location.hash);
         const scroll = window.scrollY;
+        if (this.draftPath && !(route.name === 'note' && route.path === this.draftPath)) await this.discardDraft();
+        if (route.name === 'today') {
+            history.replaceState(null, '', '#/');
+            await this.openToday();
+            return;
+        }
+        if (route.name === 'capture') {
+            await this.showHome({ capture: true });
+            return;
+        }
         if (route.name === 'note') await this.showFile(route.path, route.fragment);
         else if (route.name === 'folder') await this.showFolder(route.path);
         else if (route.name === 'tag') await this.showTag(route.tag);
@@ -696,7 +738,7 @@ class VaultApp {
         return { view, seq: this.renderSeq };
     }
 
-    async showHome() {
+    async showHome({ capture = false } = {}) {
         this.current = null;
         this.tree.setActive(null);
         const { view } = this.beginView('');
@@ -751,6 +793,7 @@ class VaultApp {
             return;
         }
         home.append(
+            this.captureBox({ focus: capture || finePointer() }),
             el(
                 'div',
                 { className: 'hero-actions' },
@@ -768,7 +811,7 @@ class VaultApp {
                     'button',
                     { type: 'button', className: 'btn btn-ghost', onclick: () => this.openSwitcher() },
                     'open a note ',
-                    el('kbd', { dataset: { kbdMod: '' } }, '⌘K'),
+                    el('kbd', { dataset: { kbdMod: '' } }, '⌘O'),
                 ),
                 el(
                     'button',
@@ -962,10 +1005,12 @@ class VaultApp {
         const exists = edit ? edit.text !== null : Boolean(file);
         const kind = file?.kind || edit?.kind || kindOf(path);
         const isDrawingPath = isExcalidrawPath(path);
-        const editing = (kind === 'note' || isDrawingPath) && exists && this.editNext === path;
+        let editing = (kind === 'note' || isDrawingPath) && exists && this.editNext === path;
         const showSource = exists && this.sourceNext === path;
+        const reading = this.readNext === path;
         this.editNext = null;
         this.sourceNext = null;
+        this.readNext = null;
         this.current = { path, sha: file?.sha ?? null, kind, exists, excalidraw: isDrawingPath };
         this.tree.setActive(path);
         const { view, seq } = this.beginView(displayName(path));
@@ -997,6 +1042,9 @@ class VaultApp {
             if (seq !== this.renderSeq) return;
             const isDrawing = isDrawingPath || (text != null && isExcalidrawFile(path, text));
             this.current.excalidraw = isDrawing;
+            // Notes open ready to type; reading view is a toggle (or the default, in settings).
+            if (!isDrawing && kind === 'note' && !reading && !showSource && !prefersReading()) editing = true;
+            article.classList.toggle('is-editing', editing && !isDrawing);
             const actions = this.fileActions(path, kind, editing, Boolean(edit), { excalidraw: isDrawing, showSource });
             if (text == null) {
                 header.append(actions);
@@ -1015,7 +1063,9 @@ class VaultApp {
             }
             if (editing) {
                 header.append(actions);
-                this.openEditor(article, path, text);
+                this.makeTitleEditable(header.querySelector('.page-title'), path);
+                this.openEditor(article, path, text, fragment);
+                this.showBacklinks(article, path, seq);
                 return;
             }
             if (showSource && isDrawing) {
@@ -1281,12 +1331,12 @@ class VaultApp {
                     'button',
                     {
                         type: 'button',
-                        className: `btn btn-sm ${editing ? 'btn-primary' : 'btn-ghost'}`,
+                        className: `btn btn-sm ${editing && excalidraw ? 'btn-primary' : 'btn-ghost'}`,
                         dataset: { editToggle: 'true' },
-                        title: 'Ctrl/⌘+E',
+                        title: excalidraw ? 'Ctrl/⌘+E' : editing ? 'Reading view (Ctrl/⌘+E)' : 'Edit (Ctrl/⌘+E)',
                         onclick: () => this.toggleEdit(),
                     },
-                    editing ? 'done' : excalidraw ? 'edit drawing' : 'edit',
+                    excalidraw ? (editing ? 'done' : 'edit drawing') : editing ? 'read' : 'edit',
                 ),
             );
         }
@@ -1358,19 +1408,195 @@ class VaultApp {
         ];
     }
 
-    openEditor(article, path, text) {
+    openEditor(article, path, text, fragment = null) {
         const editor = new NoteEditor({
             text,
-            onChange: (value) => this.sync.saveLocal(path, value),
+            onChange: (value) => {
+                // A new note goes to GitHub once it has something in it.
+                if (this.draftPath === path && value.trim()) this.keepDraft();
+                return this.sync.saveLocal(path, value);
+            },
             suggest: (query) => this.linkSuggestions(query, path),
             onSave: () => this.syncNow(),
+            onOpenLink: (link) => this.openLinkFromEditor(link, path),
             onUploadImages: (files) => this.uploadImagesForNote(path, files),
         });
         this.editor = editor;
         this.editorPath = path;
         article.append(editor.element);
-        editor.focus(!text.trim() ? false : this.focusEnd);
+        const title = this.titleNext === path ? article.querySelector('.page-title.is-editable') : null;
+        if (title) {
+            // A brand-new note: name it first, Enter moves on to the text.
+            title.focus();
+            getSelection()?.selectAllChildren(title);
+        } else if (fragment && editor.revealHeading(fragment)) {
+            // Opened from a link to a heading: the caret is on it.
+        } else if (this.focusNext || this.focusEnd || finePointer()) {
+            // On phones, opening a note doesn't pop the keyboard unless you asked to write.
+            editor.focus(this.focusEnd);
+        }
+        this.titleNext = null;
+        this.focusNext = false;
         this.focusEnd = false;
+    }
+
+    /** In editing view the title is the file name: change it and press Enter to rename. */
+    makeTitleEditable(title, path) {
+        if (!title) return;
+        title.contentEditable = 'plaintext-only';
+        if (title.contentEditable !== 'plaintext-only') title.contentEditable = 'true';
+        title.spellcheck = false;
+        title.title = 'Rename';
+        title.classList.add('is-editable');
+        const name = displayName(path);
+        let done = false;
+        const commit = async (thenWrite) => {
+            if (done) return;
+            done = true;
+            const typed = title.textContent.replace(/\s+/g, ' ').trim();
+            const revert = () => {
+                title.textContent = name;
+                done = false;
+            };
+            if (!typed || typed === name) {
+                revert();
+                if (thenWrite) this.editor?.focus(true);
+                return;
+            }
+            if (typed.includes('/')) {
+                toast('Names can\'t contain "/". Use ⋯ → Move to… to change folders.', { type: 'error' });
+                revert();
+                return;
+            }
+            const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
+            let to;
+            try {
+                to = notePathFrom(`${folder}${typed}`);
+            } catch (error) {
+                toast(error.message, { type: 'error' });
+                revert();
+                return;
+            }
+            this.focusNext = thenWrite;
+            if (!(await this.moveFiles([{ from: path, to }]))) revert();
+        };
+        title.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                commit(true);
+            } else if (event.key === 'Escape') {
+                event.preventDefault();
+                title.textContent = name;
+                this.editor?.focus();
+            }
+        });
+        title.addEventListener('blur', () => commit(false));
+        title.addEventListener('paste', (event) => {
+            event.preventDefault();
+            const text = event.clipboardData?.getData('text/plain')?.replace(/\s+/g, ' ') || '';
+            document.execCommand('insertText', false, text);
+        });
+    }
+
+    /** Ctrl/Cmd+click in the editor: open the note (creating it, like Obsidian) or the URL. */
+    async openLinkFromEditor(link, fromPath) {
+        if (link.href) {
+            if (/^[a-z][a-z0-9+.-]*:/i.test(link.href)) {
+                window.open(link.href, '_blank', 'noopener');
+                return;
+            }
+            const target = this.links.resolveHref(link.href, fromPath);
+            if (target) location.hash = noteHref(target);
+            else toast(`"${link.href}" isn't in the vault.`, { type: 'error' });
+            return;
+        }
+        const { target, fragment } = parseLinkTarget(link.wikilink);
+        const resolved = target ? this.links.resolveWikilink(target, fromPath) : fromPath;
+        if (resolved) {
+            location.hash = noteHref(resolved, fragment);
+            return;
+        }
+        let path;
+        try {
+            const folder = target.includes('/') ? '' : newNoteFolder(fromPath, await this.appConfig());
+            path = notePathFrom(folder ? `${folder}/${target}` : target);
+        } catch (error) {
+            toast(error.message, { type: 'error' });
+            return;
+        }
+        await this.sync.saveLocal(path, '');
+        await this.reloadFiles();
+        this.editNext = path;
+        this.focusNext = true;
+        location.hash = noteHref(path);
+    }
+
+    async appConfig() {
+        try {
+            return JSON.parse((await this.sync.text('.obsidian/app.json')) || '{}');
+        } catch {
+            return {};
+        }
+    }
+
+    /** The new note now has a name or text: let it sync. */
+    keepDraft() {
+        if (!this.draftPath) return;
+        this.sync.release(this.draftPath);
+        this.draftPath = null;
+    }
+
+    /** Left a new note without writing anything: remove it (it never reached GitHub). */
+    async discardDraft() {
+        const path = this.draftPath;
+        this.draftPath = null;
+        const text = this.editorPath === path && this.editor ? this.editor.value : await this.sync.text(path);
+        if (text != null && !text.trim()) {
+            if (this.editorPath === path && this.editor) {
+                this.editor.save.cancel();
+                this.editor = null;
+                this.editorPath = null;
+            }
+            await this.sync.deleteLocal(path);
+            await this.reloadFiles();
+        }
+        this.sync.release(path);
+    }
+
+    /** Home-screen capture: a line added to today's note without opening it. */
+    captureBox({ focus = false } = {}) {
+        const input = el('input', {
+            className: 'capture__input',
+            placeholder: "add to today's note…   ([] for a task)",
+            ariaLabel: "Add a line to today's note",
+            autocomplete: 'off',
+            enterKeyHint: 'send',
+        });
+        input.addEventListener('keydown', async (event) => {
+            if (event.key !== 'Enter' || event.isComposing) return;
+            event.preventDefault();
+            const text = input.value.trim();
+            if (!text) return;
+            input.value = '';
+            try {
+                const path = await this.appendToToday(text);
+                toast(`Added to ${displayName(path)}`, { type: 'success' });
+            } catch (error) {
+                input.value = text;
+                toast(`Couldn't add it: ${error.message}`, { type: 'error' });
+            }
+        });
+        if (focus) requestAnimationFrame(() => input.focus({ preventScroll: true }));
+        return el('label', { className: 'capture' }, el('span', { className: 'capture__sigil' }, '+'), input);
+    }
+
+    async appendToToday(text) {
+        const { path } = await this.ensureToday();
+        const current = (await this.sync.text(path)) ?? '';
+        const separator = current && !current.endsWith('\n') ? '\n' : '';
+        await this.sync.saveLocal(path, `${current}${separator}${captureLine(text)}\n`);
+        await this.reloadFiles();
+        return path;
     }
 
     async attachmentFolder(notePath) {
@@ -1453,6 +1679,7 @@ class VaultApp {
         if (!path || (this.current.kind !== 'note' && !this.current.excalidraw)) return;
         if (this.editor && this.editorPath === path) {
             this.editor.flush();
+            this.readNext = path;
             this.route({ keepScroll: false });
         } else if (this.excalidraw && this.excalidrawPath === path) {
             // Toggle view/edit mode in-place without destroying the Excalidraw canvas or zoom level.
@@ -1547,23 +1774,14 @@ class VaultApp {
                   : this.current?.path?.includes('/')
                     ? this.current.path.slice(0, this.current.path.lastIndexOf('/') + 1)
                     : '';
-        const input = await promptDialog('New note', {
-            label: 'name (use / for folders)',
-            value: `${folder}Untitled`,
-            placeholder: 'Folder/Note name',
-            confirmLabel: 'Create',
-        });
-        if (input === null) return;
-        let path;
-        try {
-            path = this.freePath(notePathFrom(input));
-        } catch (error) {
-            toast(error.message, { type: 'error' });
-            return;
-        }
+        const path = this.freePath(`${folder}Untitled.md`);
+        // Held back from GitHub until it has a name or some text; dropped if left empty.
+        this.sync.hold(path);
         await this.sync.saveLocal(path, '');
         await this.reloadFiles();
+        this.draftPath = path;
         this.editNext = path;
+        this.titleNext = path;
         location.hash = noteHref(path);
     }
 
@@ -1669,6 +1887,7 @@ class VaultApp {
     async moveFiles(moves, { folder = null } = {}) {
         moves = moves.filter((m) => m.from !== m.to);
         if (!moves.length) return false;
+        if (this.draftPath && moves.some((m) => m.from === this.draftPath)) this.keepDraft();
         if (this.editor) await this.editor.flush();
         await this.reloadFiles();
         const leaving = new Set(moves.map((m) => m.from.toLowerCase()));
@@ -1710,12 +1929,17 @@ class VaultApp {
             location.hash = folderHref(folder.to + route.path.slice(folder.from.length));
         else await this.route({ keepScroll: true });
         const fixed = rewrites.filter((r) => r.others).length;
+        const links = fixed ? `updated links in ${fixed} note${fixed === 1 ? '' : 's'}` : '';
+        const renamed = !folder && moves.length === 1 && parentOf(moves[0].from) === parentOf(moves[0].to);
+        // A rename shows in the title; only say something if other notes changed too.
+        if (renamed) {
+            if (links) toast(`Renamed; ${links}.`, { type: 'success' });
+            return true;
+        }
         const what = folder
             ? `Moved "${folder.from.split('/').pop()}" (${moves.length} file${moves.length === 1 ? '' : 's'})`
             : `Moved to ${parentOf(moves[0].to) || 'the vault root'}`;
-        toast(`${what}${fixed ? `, updated links in ${fixed} note${fixed === 1 ? '' : 's'}` : ''}.`, {
-            type: 'success',
-        });
+        toast(`${what}${links ? `, ${links}` : ''}.`, { type: 'success' });
         return true;
     }
 
@@ -1762,24 +1986,29 @@ class VaultApp {
         );
     }
 
-    async openToday() {
+    /** Today's daily note, created from the vault's template if it doesn't exist yet. */
+    async ensureToday() {
         const settings = await this.dailySettings();
         const date = new Date();
         const path = dailyPath(date, settings);
-        if (!this.exists(path)) {
-            let text = '';
-            if (settings.template) {
-                const template = await this.sync.text(
-                    settings.template.endsWith('.md') ? settings.template : `${settings.template}.md`,
-                );
-                if (template != null)
-                    text = applyTemplate(template, { date, title: displayName(path), format: settings.format });
-            }
-            await this.sync.saveLocal(path, text);
-            await this.reloadFiles();
-            this.editNext = path;
-            this.focusEnd = true;
+        if (this.exists(path)) return { path, created: false };
+        let text = '';
+        if (settings.template) {
+            const template = await this.sync.text(
+                settings.template.endsWith('.md') ? settings.template : `${settings.template}.md`,
+            );
+            if (template != null)
+                text = applyTemplate(template, { date, title: displayName(path), format: settings.format });
         }
+        await this.sync.saveLocal(path, text);
+        await this.reloadFiles();
+        return { path, created: true };
+    }
+
+    async openToday() {
+        const { path } = await this.ensureToday();
+        this.editNext = path;
+        this.focusEnd = true;
         location.hash = noteHref(path);
         if (parseRoute(location.hash).path === this.current?.path) this.route();
     }
@@ -1904,6 +2133,26 @@ class VaultApp {
                     themeButtons.forEach((b) => b.classList.toggle('is-active', b === button));
                     this.excalidraw?.setTheme(currentExcalidrawTheme());
                 });
+                return button;
+            });
+            const openInButtons = [
+                ['edit', 'editing'],
+                ['read', 'reading'],
+            ].map(([value, label]) => {
+                const button = el(
+                    'button',
+                    { type: 'button', className: (prefersReading() ? 'read' : 'edit') === value ? 'is-active' : '' },
+                    label,
+                );
+                button.addEventListener('click', () => {
+                    try {
+                        localStorage.setItem(OPEN_IN_KEY, value);
+                    } catch {
+                        // Not remembered in private windows.
+                    }
+                    openInButtons.forEach((b) => b.classList.toggle('is-active', b === button));
+                });
+                return button;
             });
             const paletteButtons = PALETTES.map(({ id, label, swatch }) => {
                 const button = el(
@@ -2035,6 +2284,8 @@ class VaultApp {
                 ),
                 preview,
                 el('div', { className: 'modal__actions modal__actions--start' }, saveDaily),
+                el('div', { className: 'section-label eyebrow' }, 'open notes in'),
+                el('div', { className: 'segmented' }, ...openInButtons),
                 el('div', { className: 'section-label eyebrow' }, 'theme'),
                 el('div', { className: 'segmented' }, ...themeButtons),
                 el('div', { className: 'section-label eyebrow' }, 'palette'),

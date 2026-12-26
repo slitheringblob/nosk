@@ -139,6 +139,8 @@ export class VaultSync extends Emitter {
         this.lastPull = 0;
         this.pendingCount = 0;
         this.urls = new Map();
+        // Paths saved on the device but not pushed yet (a new note that is still empty).
+        this.held = new Set();
         this.lock = Promise.resolve();
         this.pulling = null;
         this.pushing = null;
@@ -167,8 +169,18 @@ export class VaultSync extends Emitter {
     }
 
     async countPending() {
-        this.pendingCount = (await this.store.allPending()).length;
+        this.pendingCount = (await this.store.allPending()).filter((e) => !this.held.has(e.path)).length;
         return this.pendingCount;
+    }
+
+    /** Keep a local file out of pushes (a new note nobody has written in yet). */
+    hold(path) {
+        this.held.add(path);
+    }
+
+    /** Let a held file go to GitHub with the next push. */
+    release(path) {
+        if (this.held.delete(path)) this.schedulePush();
     }
 
     /** Run `fn` once nothing else is reading or writing the store. */
@@ -478,7 +490,7 @@ export class VaultSync extends Emitter {
 
     async runPush() {
         for (let attempt = 1; ; attempt += 1) {
-            const pending = await this.store.allPending();
+            const pending = (await this.store.allPending()).filter((e) => !this.held.has(e.path));
             if (!pending.length) {
                 this.pendingCount = 0;
                 if (this.state === 'pending') this.setState('idle');

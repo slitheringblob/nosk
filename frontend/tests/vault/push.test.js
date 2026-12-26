@@ -124,6 +124,19 @@ describe('local edits', () => {
         expect((await sync.pull()).changed).toEqual([]);
     });
 
+    it('holds a new empty note back from pushes until it is released', async () => {
+        sync.hold('Untitled.md');
+        await sync.saveLocal('Untitled.md', '');
+        await sync.saveLocal('Note.md', 'changed\n');
+        expect(sync.pendingCount).toBe(1);
+        await sync.push();
+        expect(repo.files['Untitled.md']).toBeUndefined();
+        expect(repo.files['Note.md']).toBe('changed\n');
+        sync.release('Untitled.md');
+        await sync.push();
+        expect(repo.files['Untitled.md']).toBe('');
+    });
+
     it('moving a file back where it was leaves nothing to push', async () => {
         await sync.renameLocal('Note.md', 'A/Note.md');
         await sync.renameLocal('A/Note.md', 'Note.md');

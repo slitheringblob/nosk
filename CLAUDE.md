@@ -54,6 +54,15 @@ cd frontend && npm run vendor                                             # refr
   (no text); their bytes are sent as base64 at push. `movedFrom` only shapes the commit message.
 - Pull, push and local edits run one at a time through `sync.exclusive()`; open editors flush
   via `sync.beforeSync` before each sync.
+- **Editor** (`editor.js`): a plain textarea with transparent text over a highlighted copy
+  (`highlight.js`). The two must lay out identically: any CSS that affects glyph positions goes
+  on both selectors, and the highlighter may only wrap text in `<span>`s (colour/weight/style),
+  never add or drop characters (tested in `writing.test.js`). Typing helpers use `beforeinput`
+  so they work with phone keyboards; edits go through `replace()` to keep undo.
+- **New notes** are created at once as `Untitled.md` and held out of pushes (`sync.hold`) until
+  they get a name or text (`app.keepDraft`); left empty, they're deleted (`app.discardDraft`).
+  Notes open in editing view; only focus the editor on a fine pointer or an explicit "write"
+  action (today, new, capture), so phones don't pop the keyboard on every note.
 - **Rendering** (`render.js`): marked + extensions for Obsidian syntax, sanitized with DOMPurify,
   then `hydrate()` adds images, embeds, callouts, math, highlighting. Link resolution follows
   Obsidian (`links.js`).
