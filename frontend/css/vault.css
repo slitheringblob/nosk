@@ -440,3 +440,10 @@ a.crumb:hover { color: var(--amber); }
 @media (pointer: coarse) {
     .note-editor, .note-editor-highlight, .capture__input, .palette__input, .sidebar__filter { font-size: 16px; }
 }
+
+/* --- Phone in the browser's desktop mode (desktop-mode.js): sized up, the page is shrunk ------ */
+
+.desktop-hint { --s: var(--hint-scale, 1); position: fixed; left: 0; right: 0; bottom: 0; z-index: 400; display: flex; align-items: flex-start; gap: calc(12px * var(--s)); padding: calc(14px * var(--s)) calc(16px * var(--s)) calc(16px * var(--s)); background: var(--bg-elev); border-top: calc(2px * var(--s)) solid var(--amber); box-shadow: var(--shadow-float); color: var(--txt); font-family: var(--mono); font-size: calc(15px * var(--s)); line-height: 1.5; }
+.desktop-hint p { margin: 0; flex: 1; }
+.desktop-hint b { color: var(--amber); }
+.desktop-hint button { flex: none; padding: 0 calc(6px * var(--s)); background: none; border: 0; color: var(--txt-2); font: inherit; font-size: calc(26px * var(--s)); line-height: 1; cursor: pointer; }

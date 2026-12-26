@@ -6,6 +6,7 @@ import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
 import { applyTemplate, dailyPath, detectDaily } from './daily.js';
+import { showDesktopModeHint } from './desktop-mode.js';
 import { NoteEditor, toggleTaskLine } from './editor.js';
 import {
     currentExcalidrawTheme,
@@ -284,6 +285,7 @@ class VaultApp {
 
     async start() {
         theme.watch();
+        showDesktopModeHint();
         if ('serviceWorker' in navigator && location.protocol !== 'file:') {
             navigator.serviceWorker.register('sw.js').catch(() => {});
         }
