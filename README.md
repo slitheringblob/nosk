@@ -29,6 +29,17 @@ repo you own, and Obsidian keeps working exactly as before.
   `api.github.com`. No accounts, no analytics, nothing in between.
 - **Feels like an app on your phone.** Add it to your home screen and it opens full-screen.
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/editing.png" alt="Editing a daily note in nosk, with [[link]] suggestions open"></td>
+    <td width="50%"><img src="docs/search.png" alt="Full-text search across the vault in nosk's purple theme"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Write in markdown, with <code>[[link]]</code> suggestions as you type</sub></td>
+    <td align="center"><sub>Search every note, here in the purple theme</sub></td>
+  </tr>
+</table>
+
 <p align="center"><img src="docs/phone.png" alt="nosk on a phone" width="300"></p>
 
 ## Get started
