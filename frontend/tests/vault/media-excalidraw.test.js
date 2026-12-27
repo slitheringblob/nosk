@@ -1,7 +1,6 @@
 import LZString from 'lz-string';
-import * as markedLib from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { attachmentFolderFor, imageFileName } from '../../js/vault/app.js';
+import { attachmentFileName, attachmentFolderFor, attachmentSnippet, imageFileName } from '../../js/vault/app.js';
 import {
     isExcalidrawFile,
     isExcalidrawPath,
@@ -19,7 +18,6 @@ import { VaultStore } from '../../js/vault/store.js';
 import { VaultSync } from '../../js/vault/sync.js';
 
 beforeAll(() => {
-    window.marked = markedLib;
     window.LZString = LZString;
 });
 
@@ -256,6 +254,21 @@ describe('Attachment folder resolution and binary blob upload sync', () => {
         const d = new Date(2026, 10, 24, 14, 5, 9);
         expect(imageFileName({ name: 'image.png', type: 'image/png' }, d)).toBe('Pasted image 20261124140509.png');
         expect(imageFileName({ name: 'diagram:v1.webp', type: 'image/webp' }, d)).toBe('diagram-v1.webp');
+    });
+
+    it('keeps attached files under their own names and embeds only what renders inline', () => {
+        const d = new Date(2026, 10, 24, 14, 5, 9);
+        expect(attachmentFileName({ name: 'Attention Is All You Need.pdf', type: 'application/pdf' }, d)).toBe(
+            'Attention Is All You Need.pdf',
+        );
+        expect(attachmentFileName({ name: 'results:v2?.csv', type: 'text/csv' }, d)).toBe('results-v2-.csv');
+        expect(attachmentFileName({ name: 'image.png', type: 'image/png' }, d)).toBe('Pasted image 20261124140509.png');
+        expect(attachmentFileName({ name: '', type: '' }, d)).toBe('Pasted file 20261124140509.bin');
+        expect(attachmentSnippet('Attachments/pic.png', 'pic.png')).toBe('![[pic.png]]');
+        expect(attachmentSnippet('Attachments/data.csv', 'data.csv')).toBe('![[data.csv]]');
+        expect(attachmentSnippet('Attachments/paper.pdf', 'paper.pdf')).toBe('[[paper.pdf]]');
+        expect(attachmentSnippet('Attachments/Notes.md', 'Notes')).toBe('[[Notes]]');
+        expect(attachmentSnippet('Attachments/a.zip', 'a.zip')).toBe('[[a.zip]]');
     });
 
     it('saves binary blobs locally, preserves them across pruneBlobs, and commits base64 on push', async () => {

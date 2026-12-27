@@ -165,6 +165,31 @@ export function imageFileName(file, date = new Date()) {
     return `Pasted image ${stamp}.${ext}`;
 }
 
+/** The name an attached file is saved under: its own, cleaned; pasted images get a timestamp. */
+export function attachmentFileName(file, date = new Date()) {
+    const image = file?.type?.startsWith('image/') || /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(file?.name || '');
+    if (image) return imageFileName(file, date);
+    const cleaned = String(file?.name || '')
+        .trim()
+        .replace(/[*"\\<>:|?#^[\]/]/g, '-')
+        .replace(/^\.+/, '');
+    return (
+        cleaned ||
+        imageFileName({ name: '', type: '' }, date)
+            .replace(/^Pasted image /, 'Pasted file ')
+            .replace(/\.png$/, '.bin')
+    );
+}
+
+/** What an attachment adds to a note: images and tables embed, everything else is a link. */
+export function attachmentSnippet(path, name) {
+    const embed = ['image'].includes(kindOf(path)) || /\.(csv|tsv)$/i.test(path);
+    return `${embed ? '!' : ''}[[${name}]]`;
+}
+
+// GitHub refuses files over 100 MB and warns from 50 MB.
+const MAX_GITHUB_FILE = 50 * 1024 * 1024;
+
 /** Turn what the user typed into a vault path for a note, or throw with a readable reason. */
 export function notePathFrom(input) {
     const cleaned = String(input || '')
@@ -2124,7 +2149,7 @@ class VaultApp {
             onTemplate: () => this.insertTemplate(),
             onSave: () => this.syncNow(),
             onOpenLink: (link) => this.openLinkFromEditor(link, path),
-            onUploadImages: (files) => this.uploadImagesForNote(path, files),
+            onUploadFiles: (files) => this.uploadFilesForNote(path, files),
         });
         this.editor = editor;
         this.editorPath = path;
@@ -2322,28 +2347,40 @@ class VaultApp {
         for (let n = 1; ; n += 1) if (!this.exists(`${stem} ${n}${ext}`)) return `${stem} ${n}${ext}`;
     }
 
-    async uploadImagesForNote(notePath, files) {
+    /**
+     * Save pasted, dropped or picked files into the attachments folder: text files (notes, CSV,
+     * JSON...) as text so they open and sync like notes, the rest as bytes. Returns what to add
+     * to the note for each one.
+     */
+    async uploadFilesForNote(notePath, files) {
         const folder = await this.attachmentFolder(notePath);
         const snippets = [];
         for (const file of files) {
+            const label = file.name || 'file';
             try {
-                const name = imageFileName(file);
+                if (!this.connection?.local && file.size > MAX_GITHUB_FILE) {
+                    toast(`"${label}" is over 50 MB, more than GitHub takes in one file.`, { type: 'error' });
+                    continue;
+                }
+                const name = attachmentFileName(file);
                 const rawPath = folder ? `${folder}/${name}` : name;
                 const path = this.freeBinaryPath(rawPath);
-                const buffer = await file.arrayBuffer();
-                await this.sync.saveBlobLocal(path, buffer);
+                const kind = kindOf(path);
+                if (kind === 'note' || kind === 'text' || kind === 'config')
+                    await this.sync.saveLocal(path, await file.text());
+                else await this.sync.saveBlobLocal(path, await file.arrayBuffer());
                 await this.reloadFiles();
                 const base = path.split('/').pop();
-                const unique = this.links.resolveWikilink(base, notePath) === path;
-                snippets.push(`![[${unique ? base : path}]]`);
+                const target = kind === 'note' ? base.replace(/\.md$/i, '') : base;
+                const unique = this.links.resolveWikilink(target, notePath) === path;
+                snippets.push(attachmentSnippet(path, unique ? target : path.replace(/\.md$/i, '')));
             } catch (error) {
-                toast(`Couldn't add image "${file.name || 'image'}": ${error.message}`, { type: 'error' });
+                toast(`Couldn't add "${label}": ${error.message}`, { type: 'error' });
             }
         }
         if (snippets.length) {
-            toast(`Added ${snippets.length} image${snippets.length === 1 ? '' : 's'} (will sync on next push).`, {
-                type: 'success',
-            });
+            const saved = this.connection?.local ? '' : ' (will sync on next push)';
+            toast(`Added ${snippets.length} file${snippets.length === 1 ? '' : 's'}${saved}.`, { type: 'success' });
         }
         return snippets;
     }

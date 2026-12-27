@@ -90,7 +90,7 @@ export class NoteEditor {
      * onTemplate(): the toolbar's "insert template" button.
      * onSave(): Ctrl/Cmd+S.
      * onOpenLink(link): Ctrl/Cmd+click on a link; link is { wikilink } or { href }.
-     * onUploadImages(files): called with File[] on paste, drag-drop, or toolbar image button;
+     * onUploadFiles(files): called with File[] on paste, drag-drop, or the toolbar's attach button;
      *   returns Promise<string[]> of markdown snippets to insert at the caret.
      */
     constructor({
@@ -101,7 +101,7 @@ export class NoteEditor {
         onTemplate = null,
         onSave,
         onOpenLink = null,
-        onUploadImages = null,
+        onUploadFiles = null,
         saveDelay = 300,
         placeholder = 'Start writing…',
     }) {
@@ -111,7 +111,7 @@ export class NoteEditor {
         this.onTemplate = onTemplate;
         this.onSave = onSave;
         this.onOpenLink = onOpenLink;
-        this.onUploadImages = onUploadImages;
+        this.onUploadFiles = onUploadFiles;
         this.textarea = el('textarea', {
             className: 'note-editor',
             spellcheck: true,
@@ -146,7 +146,7 @@ export class NoteEditor {
             setTimeout(() => this.closeSuggestions(), 150);
             this.flush();
         });
-        if (this.onUploadImages) this.bindImageDrops();
+        if (this.onUploadFiles) this.bindFileDrops();
         this.renderHighlight();
         requestAnimationFrame(() => this.autosize());
     }
@@ -540,16 +540,9 @@ export class NoteEditor {
         this.suggestions = [];
     }
 
-    // ------------------------------------------------------------ image paste / drop / pick
+    // ------------------------------------------------------------ attachments: paste / drop / pick
 
-    bindImageDrops() {
-        const extractImages = (list) =>
-            [...(list || [])].filter(
-                (file) =>
-                    file &&
-                    (file.type?.startsWith('image/') || /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(file.name || '')),
-            );
-
+    bindFileDrops() {
         this.textarea.addEventListener('paste', (event) => {
             const items = event.clipboardData?.items;
             const files = items
@@ -558,10 +551,9 @@ export class NoteEditor {
                       .map((item) => item.getAsFile())
                       .filter(Boolean)
                 : [...(event.clipboardData?.files || [])];
-            const images = extractImages(files);
-            if (!images.length) return;
+            if (!files.length) return;
             event.preventDefault();
-            this.handleImageFiles(images);
+            this.handleFiles(files);
         });
 
         this.textarea.addEventListener('dragover', (event) => {
@@ -575,31 +567,27 @@ export class NoteEditor {
         });
         this.textarea.addEventListener('drop', (event) => {
             this.textarea.classList.remove('is-drop-image');
-            const images = extractImages(event.dataTransfer?.files);
-            if (!images.length) return;
+            const files = [...(event.dataTransfer?.files || [])];
+            if (!files.length) return;
             event.preventDefault();
-            this.handleImageFiles(images);
+            this.handleFiles(files);
         });
     }
 
-    pickImages() {
-        if (!this.onUploadImages) return;
-        const input = el('input', {
-            type: 'file',
-            accept: 'image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp,image/svg+xml',
-            multiple: true,
-        });
+    pickFiles() {
+        if (!this.onUploadFiles) return;
+        const input = el('input', { type: 'file', multiple: true });
         input.addEventListener('change', () => {
             const files = [...(input.files || [])];
-            if (files.length) this.handleImageFiles(files);
+            if (files.length) this.handleFiles(files);
         });
         input.click();
     }
 
-    async handleImageFiles(files) {
-        if (!this.onUploadImages || !files.length) return;
+    async handleFiles(files) {
+        if (!this.onUploadFiles || !files.length) return;
         const { selectionStart: start, selectionEnd: end } = this.textarea;
-        const snippets = await this.onUploadImages(files);
+        const snippets = await this.onUploadFiles(files);
         if (!snippets?.length) return;
         this.replace(start, end, snippets.join('\n'));
     }
@@ -623,7 +611,7 @@ export class NoteEditor {
             button('•', 'Bullet list', () => this.toggleList()),
             button('☐', 'Task (Ctrl/⌘+Enter)', () => this.toggleTask()),
             button('[[', 'Link to a note', () => this.insertLink()),
-            this.onUploadImages ? button('▣', 'Insert image (or paste/drop)', () => this.pickImages()) : null,
+            this.onUploadFiles ? button('▣', 'Attach a file or image (or paste/drop)', () => this.pickFiles()) : null,
             this.onTemplate ? button('⎘', 'Insert template', () => this.onTemplate()) : null,
             button('⇥', 'Indent', () => this.indent(false)),
             button('⇤', 'Outdent', () => this.indent(true)),
