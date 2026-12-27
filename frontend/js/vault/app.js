@@ -5,6 +5,7 @@ import { SidebarLayout } from '../sidebar-layout.js';
 import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
+import { phoneSettings, takeConnectLink } from './connect-link.js';
 import { capturePage, rewriteMovedLinks } from './core.js';
 import { applyTemplate, dailyPath, detectDaily, formatDate } from './daily.js';
 import { bindChartTooltips, showCsv } from './data-view.js';
@@ -279,9 +280,18 @@ class VaultApp {
         if ('serviceWorker' in navigator && location.protocol !== 'file:') {
             navigator.serviceWorker.register('sw.js').catch(() => {});
         }
+        // A link from another device's QR code fills in the connect form (never connects by itself).
+        const scanned = takeConnectLink();
         this.connection = await this.store.getMeta('connection');
-        if (this.connection) await this.boot();
+        if (scanned && !this.isConnection(scanned)) this.showSetup({ scanned });
+        else if (this.connection) await this.boot();
         else this.showSetup();
+    }
+
+    /** True when a scanned connection is the one this device already has. */
+    isConnection({ owner, repo, token }) {
+        const c = this.connection;
+        return Boolean(c && !c.local && c.owner === owner && c.repo === repo && c.token === token);
     }
 
     // ------------------------------------------------------------ desktop app
@@ -545,24 +555,25 @@ class VaultApp {
 
     // ------------------------------------------------------------ connecting
 
-    showSetup({ reason = '' } = {}) {
+    showSetup({ reason = '', scanned = null } = {}) {
         $('app').hidden = true;
         const setup = $('setup');
         setup.hidden = false;
         const previous = this.connection || {};
+        const filled = scanned || previous;
         const error = el('p', { className: 'form-error', role: 'alert' }, reason);
         const repoInput = el('input', {
             name: 'repo',
             required: true,
             placeholder: 'owner/vault-repo',
-            value: previous.owner ? `${previous.owner}/${previous.repo}` : '',
+            value: filled.owner ? `${filled.owner}/${filled.repo}` : '',
             autocomplete: 'off',
             spellcheck: false,
         });
         const branchInput = el('input', {
             name: 'branch',
             placeholder: 'default branch',
-            value: previous.branch || '',
+            value: filled.branch || '',
             autocomplete: 'off',
             spellcheck: false,
         });
@@ -571,9 +582,28 @@ class VaultApp {
             required: true,
             type: 'password',
             placeholder: 'github_pat_…',
+            value: scanned?.token || '',
             autocomplete: 'off',
             spellcheck: false,
         });
+        // From another device's QR code: say so, and let the person keep the vault they have.
+        const scannedNote = scanned
+            ? el(
+                  'p',
+                  { className: 'setup__scanned' },
+                  'From another device’s code: check that ',
+                  el('b', {}, `${scanned.owner}/${scanned.repo}`),
+                  ' is your vault, then connect.',
+              )
+            : null;
+        let keep = null;
+        if (scanned && previous.owner) {
+            keep = el('button', { type: 'button', className: 'btn btn-ghost btn-block' }, 'keep the current vault');
+            keep.addEventListener('click', async () => {
+                setup.hidden = true;
+                await this.boot();
+            });
+        }
         const submit = el('button', { type: 'submit', className: 'btn btn-primary btn-block' }, 'connect vault');
         const form = el(
             'form',
@@ -581,8 +611,10 @@ class VaultApp {
             el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'vault repo'), repoInput),
             el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'branch'), branchInput),
             el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'access token'), tokenInput),
+            scannedNote,
             error,
             submit,
+            keep,
         );
         form.addEventListener('submit', async (event) => {
             event.preventDefault();
@@ -663,7 +695,7 @@ class VaultApp {
                 ),
             ),
         );
-        (previous.owner ? tokenInput : repoInput).focus();
+        (scanned ? submit : previous.owner ? tokenInput : repoInput).focus();
     }
 
     /** Check the token can read the repo and branch; fills in the default branch. */
@@ -783,6 +815,16 @@ class VaultApp {
         $('sync-status').addEventListener('click', () => this.syncNow());
         window.addEventListener('hashchange', () => {
             $('app').classList.remove('sidebar-open');
+            // A code's link opened in a tab where nosk already runs: take the token out of the
+            // address bar at once, then offer the form if it's for another vault.
+            if (/^#connect(&|$)/.test(location.hash)) {
+                const scanned = takeConnectLink();
+                if (scanned && !this.isConnection(scanned)) {
+                    this.sync?.stop();
+                    this.showSetup({ scanned });
+                    return;
+                }
+            }
             this.route();
         });
         document.addEventListener('keydown', (event) => {
@@ -3063,6 +3105,7 @@ class VaultApp {
                 el('div', { className: 'segmented' }, ...themeButtons),
                 el('div', { className: 'section-label eyebrow' }, 'palette'),
                 el('div', { className: 'segmented' }, ...paletteButtons),
+                ...(local || isLocalApp() ? [] : phoneSettings(this.connection)),
                 ...(local
                     ? []
                     : [

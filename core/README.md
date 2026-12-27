@@ -22,6 +22,7 @@ graph of notes is built and laid out, and what paper a PDF is.
 | `templates.blood` | Templates: filling in a template for a new note (with `nosk-template`), inserting one (properties merged), the starter set |
 | `query.blood` | Dataview-style queries: lexer, parser, evaluator over properties, inline fields and `file.*`; TABLE, LIST and TASK answers |
 | `data.blood` | CSV/TSV tables (Blood's `csv` package), number detection, ```chart specs, SVG line/bar/scatter charts |
+| `qr.blood` | QR codes (byte mode, level M, versions 1-40) as SVG, for moving a GitHub connection to a phone |
 | `sync.blood` | GitHub sync decisions: tracked files and kinds, what a pull fetches, rebasing pending edits (with `merge3`), commit messages, conflict-copy names |
 | `moves.blood` | Fixing `[[links]]` and markdown links after files move |
 | `render.blood` | Notes to safe HTML: Obsidian syntax protected, Blood's `md` for GFM, a sanitizing rebuild with links, embeds, citations, queries and charts resolved |

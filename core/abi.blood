@@ -789,6 +789,15 @@ pub fn c_rewrite_links(before_h: u64, after_h: u64, blob: [u8], mut out: [u8]) -
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- QR codes
+
+/// `text` as an SVG QR code; empty when it's too long for one.
+@export("nosk_qr_svg")
+pub fn c_qr_svg(text_in: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(text_in) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.qr.svg(t)), mut out)
+}
+
 // ---------------------------------------------------------------- editor and tree
 
 /// What Enter does at the end of `line`: [kind ("", "insert" or "replace"), text].

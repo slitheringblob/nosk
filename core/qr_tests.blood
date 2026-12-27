@@ -1,0 +1,179 @@
+namespace nosk.qr_tests
+
+priv fn at(s: nosk.qr.Symbol, x: u64, y: u64) -> bool { s.dark[y * s.size + x] }
+
+/// A codeword polynomial's value at x (GF(256), highest power first).
+priv fn eval(cw: Vec<u64>, x: u64) -> u64 {
+    let acc: u64 = 0
+    for c in cw { acc = nosk.qr.gf_mul(acc, x) ^ c }
+    acc
+}
+
+/// True when every syndrome of a block is zero: it's a valid Reed-Solomon codeword.
+priv fn valid_block(cw: Vec<u64>, ecc: u64) -> bool {
+    let x: u64 = 1
+    for _ in 0..ecc {
+        if eval(cw, x) != 0 { return false }
+        x = nosk.qr.gf_mul(x, 2)
+    }
+    true
+}
+
+priv fn bits_of(value: u64, from: u64, count: u64) -> u64 { (value >> from) & ((1 << count) - 1) }
+
+/// Read a symbol back the way a scanner does from its module grid, checking the format and
+/// version information and every block's error correction on the way: the bytes it holds.
+priv fn decode(s: nosk.qr.Symbol) -> Vec<u64> {
+    let n = s.size
+    // Format information, both copies.
+    let one: u64 = 0
+    let two: u64 = 0
+    for i in 0..15 {
+        let a = if i <= 5 { at(s, 8, i) } else if i == 6 { at(s, 8, 7) } else if i == 7 { at(s, 8, 8) } else if i == 8 { at(s, 7, 8) } else { at(s, 14 - i, 8) }
+        let b = if i < 8 { at(s, n - 1 - i, 8) } else { at(s, 8, n - 15 + i) }
+        if a { one |= 1 << i }
+        if b { two |= 1 << i }
+    }
+    assert one == two
+    let info = (one ^ 0x5412) >> 10
+    assert info >> 3 == 0 // level M
+    let mask = info & 7
+    assert nosk.qr.format_bits(mask) == one
+    assert mask == s.mask
+    assert at(s, 8, n - 8)
+    if s.version >= 7 {
+        let top: u64 = 0
+        let left: u64 = 0
+        for i in 0..18 {
+            if at(s, n - 11 + i % 3, i / 3) { top |= 1 << i }
+            if at(s, i / 3, n - 11 + i % 3) { left |= 1 << i }
+        }
+        assert top == nosk.qr.version_bits(s.version)
+        assert left == top
+    }
+    // Data modules in reading order: column pairs from the right, alternately up and down,
+    // stepping over the vertical timing column.
+    let bits: Vec<bool> = []
+    let x = n - 1
+    let up = true
+    loop {
+        if x == 6 { x = 5 }
+        for k in 0..n {
+            let y = if up { n - 1 - k } else { k }
+            for c in [x, x - 1] {
+                if !s.function[y * n + c] { bits.push(at(s, c, y) != nosk.qr.mask_hit(mask, c, y)) }
+            }
+        }
+        up = !up
+        if x < 2 { break }
+        x -= 2
+    }
+    assert bits.len() == nosk.qr.raw_modules(s.version)
+    let raw = bits.len() / 8
+    let cw: Vec<u64> = []
+    for k in 0..raw {
+        let byte: u64 = 0
+        for j in 0..8 { byte = (byte << 1) | (if bits[k * 8 + j] { 1 } else { 0 }) }
+        cw.push(byte)
+    }
+    // Undo the interleaving and check each block.
+    let (count, ecc) = nosk.qr.blocks(s.version)
+    let short = count - raw % count
+    let short_len = raw / count
+    let parts: Vec<Vec<u64>> = []
+    for _ in 0..count { parts.push([]) }
+    let k: u64 = 0
+    for j in 0..short_len - ecc + 1 {
+        for i in 0..count {
+            let len = short_len - ecc + (if i < short { 0 } else { 1 })
+            if j < len {
+                parts[i].push(cw[k])
+                k += 1
+            }
+        }
+    }
+    let data: Vec<u64> = []
+    for i in 0..count { for b in parts[i] { data.push(b) } }
+    for _ in 0..ecc {
+        for i in 0..count {
+            parts[i].push(cw[k])
+            k += 1
+        }
+    }
+    for i in 0..count { assert valid_block(parts[i], ecc) }
+    // Byte mode: 0100, the count, the bytes.
+    assert read(data, 0, 4) == 4
+    let width: u64 = if s.version < 10 { 8 } else { 16 }
+    let len = read(data, 4, width)
+    let out: Vec<u64> = []
+    for i in 0..len { out.push(read(data, 4 + width + i * 8, 8)) }
+    out
+}
+
+/// `width` bits of `data` starting at bit `pos`.
+priv fn read(data: Vec<u64>, pos: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..width { v = (v << 1) | bits_of(data[(pos + k) / 8], 7 - (pos + k) % 8, 1) }
+    v
+}
+
+priv fn round_trip(text: str) -> u64 {
+    let .Some(s) = nosk.qr.encode(std.bytes.of_str(text)) else { return 0 }
+    let want: Vec<u64> = []
+    for b in std.bytes.of_str(text) { want.push(b.to_u64()) }
+    assert decode(s) == want
+    // Finders in three corners, timing between them.
+    let corners: Vec<(u64, u64)> = [(0, 0), (s.size - 7, 0), (0, s.size - 7)]
+    for (cx, cy) in corners {
+        assert at(s, cx, cy) && at(s, cx + 6, cy + 6) && at(s, cx + 3, cy + 3) && !at(s, cx + 1, cy + 1)
+    }
+    for i in 8..s.size - 8 { assert at(s, i, 6) == (i % 2 == 0) && at(s, 6, i) == (i % 2 == 0) }
+    s.version
+}
+
+test "format and version information match the standard's tables" {
+    let want: Vec<u64> = [0x5412, 0x5125, 0x5E7C, 0x5B4B, 0x45F9, 0x40CE, 0x4F97, 0x4AA0]
+    for m in 0..8 { assert nosk.qr.format_bits(m) == want[m] }
+    assert nosk.qr.version_bits(7) == 0x07C94
+    assert nosk.qr.version_bits(8) == 0x085BC
+    assert nosk.qr.capacity(1) == 14
+    assert nosk.qr.capacity(2) == 26
+    assert nosk.qr.capacity(9) == 180
+    assert nosk.qr.capacity(10) == 213
+    assert nosk.qr.capacity(40) == 2331
+    assert nosk.qr.alignment(1).is_empty()
+    assert nosk.qr.alignment(2) == [6, 18]
+    assert nosk.qr.alignment(7) == [6, 22, 38]
+    assert nosk.qr.alignment(32) == [6, 34, 60, 86, 112, 138]
+    assert nosk.qr.alignment(36) == [6, 24, 50, 76, 102, 128, 154]
+}
+
+test "Reed-Solomon matches the standard's worked example" {
+    let data: Vec<u64> = [16, 32, 12, 86, 97, 128, 236, 17, 236, 17, 236, 17, 236, 17, 236, 17]
+    let ecc = nosk.qr.rs_remainder(data, nosk.qr.rs_divisor(10))
+    assert ecc == [165, 36, 212, 193, 237, 54, 199, 135, 44, 85]
+    let cw = data.clone()
+    for b in ecc { cw.push(b) }
+    assert valid_block(cw, 10)
+}
+
+test "symbols read back, from one block to many" {
+    assert round_trip("hi") == 1
+    assert round_trip("12345678901234") == 1
+    assert round_trip("123456789012345") == 2
+    let link = "https://example.github.io/nosk/#connect&r=someone/research-vault&b=main&t=github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"
+    assert round_trip(link) == 9
+    let long = std.text.with_capacity(1000)
+    for i in 0..90 { long.push("line $i, ü ") }
+    assert round_trip(long) > 20
+}
+
+test "svg draws dark modules on white with a quiet zone" {
+    let svg = nosk.qr.svg("hi")
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"qr\" viewBox=\"0 0 29 29\"")
+    assert svg.contains("<rect width=\"29\" height=\"29\" fill=\"#fff\"/>")
+    assert svg.contains("M4 4h7v1h-7z")
+    let huge = std.text.with_capacity(3000)
+    for _ in 0..300 { huge.push("0123456789") }
+    assert nosk.qr.svg(huge) == ""
+}

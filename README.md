@@ -216,6 +216,11 @@ nosk ~/notes
    with access to **only your notes repo** and **Contents: Read and write**.
 2. Open nosk in your browser.
 3. Enter your notes repo (`you/your-notes`) under **vault repo** and paste the token. That's it.
+4. On your phone, skip the typing: on the laptop open **Settings → another device → show QR
+   code**, scan it with the phone's camera, check the repo name and tap **connect vault**. The
+   code holds your token, so it asks first and hides itself after a minute. The token travels in
+   the link's `#fragment`, which browsers never send to a server, and nosk wipes it from the
+   address bar as soon as it reads it.
 
 ## What's next
 

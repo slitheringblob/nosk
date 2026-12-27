@@ -1,5 +1,5 @@
 // Caches the app shell so nosk opens offline. The vault itself lives in IndexedDB, not here.
-const VERSION = 'nosk-vault-v16';
+const VERSION = 'nosk-vault-v17';
 const SHELL = [
     './',
     'index.html',
@@ -31,6 +31,7 @@ const SHELL = [
     'nosk.wasm',
     'js/vault/app.js',
     'js/vault/core.js',
+    'js/vault/connect-link.js',
     'js/vault/daily.js',
     'js/vault/desktop-mode.js',
     'js/vault/editor.js',

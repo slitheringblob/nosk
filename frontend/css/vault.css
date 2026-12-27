@@ -1454,3 +1454,27 @@ a.crumb:hover {
         max-height: 200px;
     }
 }
+
+/* ---- QR code for connecting another device (always dark on white, so cameras read it) */
+.qr-area:empty {
+    display: none;
+}
+.qr-code {
+    width: min(260px, 70vw);
+    margin: 8px 0;
+    background: #fff;
+    border: 1px solid var(--bdr-hi);
+}
+.qr-code svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+.setup__scanned {
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--amber-line);
+    background: var(--amber-wash);
+    color: var(--txt);
+    font-size: 0.9em;
+}

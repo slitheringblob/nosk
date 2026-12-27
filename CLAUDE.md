@@ -138,6 +138,11 @@ cd frontend && npm run vendor                                             # refr
   addresses), the core turns HTML into a note (`capturePage`: tolerant tokenizer, main content
   by paragraph score, class/id junk words, absolute URLs). The browser build can't fetch other
   sites (CORS), so the command is desktop-only (`sync.fetchPage`).
+- **QR connect** (`connect-link.js`, core `qr.blood`): Settings → another device shows the
+  connection as a QR code (byte mode, level M, dark on white) for a link whose fragment is
+  `#connect&r=owner/repo&b=branch&t=token`. `start()` and the `hashchange` handler take it
+  out of the address bar first (`takeConnectLink`, `history.replaceState`), then only fill in the
+  connect form: a scanned link never connects or switches vaults by itself. Not shown on desktop.
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

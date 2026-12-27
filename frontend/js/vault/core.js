@@ -616,6 +616,9 @@ export function rewriteMovedLinks(text, notePath, newPath, before, after, moves)
     return f.length ? f[0] : null;
 }
 
+/** `text` as an SVG QR code (dark on white, quiet zone included); '' when it's too long. */
+export const qrSvg = (text) => core.text('nosk_qr_svg', [], [String(text)]);
+
 /** A web page as a note: { title, fileName, text, words }. */
 export function capturePage(html, url, today) {
     const [title = '', fileName = '', text = '', words = '0'] = core.fields(
