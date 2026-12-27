@@ -1,0 +1,122 @@
+namespace nosk.bibtex_tests
+
+priv const ZOTERO: str = "% Exported by Zotero
+@string{nips = \"Advances in Neural Information Processing Systems\"}
+
+@inproceedings{vaswaniAttentionAllYou2017,
+  title = {Attention Is {All} You Need},
+  author = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and others},
+  booktitle = nips # \" 30\",
+  year = {2017},
+  month = dec,
+  doi = {https://doi.org/10.5555/3295222.3295349},
+  abstract = {The dominant sequence transduction models are based on {RNNs}.},
+  file = {Full Text PDF:files/12/Vaswani et al. - 2017 - Attention.pdf:application/pdf}
+}
+
+@comment{jabref-meta: databaseType:bibtex;}
+
+@article{muller2001,
+  title = \"{\\\"U}ber {M}odelle f{\\\"u}r Sprache -- eine {\\c C}bersicht\",
+  author = {M{\\\"u}ller, J{\\\"u}rgen and Stra{\\ss}e, Fran{\\c{c}}ois and {Barnes and Noble}},
+  journal = {Zeitschrift f\\\"ur Dinge \\& Sachen},
+  year = 2001,
+  pages = {1--10},
+}
+"
+
+priv const SCHOLAR: str = "@article{devlin2018bert,
+  title={Bert: Pre-training of deep bidirectional transformers for language understanding},
+  author={Devlin, Jacob and Chang, Ming-Wei and Lee, Kenton and Toutanova, Kristina},
+  journal={arXiv preprint arXiv:1810.04805},
+  year={2018}
+}
+@misc{openai2023gpt4,
+  title = {{GPT-4} Technical Report},
+  author = {{OpenAI}},
+  date = {2023-03-15},
+  eprinttype = {arXiv},
+  eprint = {2303.08774},
+}"
+
+test "entries, keys and fields, with @string macros, # and months" {
+    let entries = nosk.bibtex.parse(ZOTERO)
+    assert entries.len() == 2
+    let e = entries[0]
+    assert e.kind == "inproceedings"
+    assert e.key == "vaswaniAttentionAllYou2017"
+    assert e.text("title") == "Attention Is All You Need"
+    assert e.text("booktitle") == "Advances in Neural Information Processing Systems 30"
+    assert e.text("month") == "December"
+    assert e.names("author") == ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"]
+}
+
+test "LaTeX accents, symbols and dashes become Unicode; braced names stay whole" {
+    let e = nosk.bibtex.parse(ZOTERO)[1]
+    assert e.text("title") == "Über Modelle für Sprache – eine Çbersicht"
+    assert e.names("author") == ["Jürgen Müller", "François Straße", "Barnes and Noble"]
+    assert e.text("journal") == "Zeitschrift für Dinge & Sachen"
+    assert e.text("year") == "2001"
+    assert nosk.bibtex.decode("\\v{S}koda \\'{e}t\\'e na\\\"{\\i}ve \\o{}re \\emph{really}") == "Škoda été naïve øre really"
+    assert nosk.bibtex.decode("The {\\TeX}book and \\LaTeX{} too") == "The TeXbook and LaTeX too"
+}
+
+test "entries become papers: DOI cleaned, arXiv from wherever it is, venue kept" {
+    let p = nosk.bibtex.paper_of(nosk.bibtex.parse(ZOTERO)[0])
+    assert p.doi == "10.5555/3295222.3295349"
+    assert p.year == 2017
+    assert p.venue == "Advances in Neural Information Processing Systems 30"
+    assert p.bibtype == "inproceedings"
+    assert p.summary == "The dominant sequence transduction models are based on RNNs."
+    let scholar = nosk.bibtex.parse(SCHOLAR)
+    let bert = nosk.bibtex.paper_of(scholar[0])
+    assert bert.arxiv == "1810.04805"
+    assert bert.venue == ""
+    let gpt = nosk.bibtex.paper_of(scholar[1])
+    assert gpt.arxiv == "2303.08774"
+    assert gpt.year == 2023
+    assert gpt.authors == ["OpenAI"]
+    assert gpt.title == "GPT-4 Technical Report"
+}
+
+test "import writes notes for new entries, keeps their keys, links their PDFs, skips what's there" {
+    let v = nosk.vault.Vault.new()
+    v.set("Papers/Vaswani et al. - 2017 - Attention.pdf", .Other, "")
+    // BERT is already in the vault under another key, by arXiv id.
+    v.set("Papers/BERT.md", .Note, "---\ncitekey: devlin2019bert\narxiv: \"1810.04805\"\n---\n")
+    let (notes, skipped) = nosk.bibtex.import(mut v, "$ZOTERO\n$SCHOLAR", "Literature", "2026-12-27")
+    assert skipped == 1
+    assert notes.len() == 3
+    assert notes[0].0 == "Literature/Attention Is All You Need.md"
+    let text = notes[0].1
+    assert text.contains("citekey: vaswaniAttentionAllYou2017\n")
+    assert text.contains("pdf: \"[[Papers/Vaswani et al. - 2017 - Attention.pdf]]\"")
+    assert text.contains("venue: \"Advances in Neural Information Processing Systems 30\"")
+    assert text.contains("bibtype: inproceedings")
+    assert text.contains("Cite it: `[@vaswaniAttentionAllYou2017]`")
+    // No PDF in the vault: no pdf property, no "Read it" line.
+    assert !notes[1].1.contains("pdf:")
+    assert !notes[1].1.contains("Read it")
+    // Importing the same file again adds nothing.
+    for n in notes { v.set(n.0.clone(), .Note, n.1.clone()) }
+    let (again, skipped_again) = nosk.bibtex.import(mut v, ZOTERO, "Literature", "")
+    assert again.len() == 0
+    assert skipped_again == 2
+}
+
+test "export writes every literature note as an entry that imports back the same" {
+    let v = nosk.vault.Vault.new()
+    v.set("A.md", .Note, "---\ntitle: \"Attention Is All You Need\"\nauthors:\n  - \"Ashish Vaswani\"\n  - \"Ludwig van Beethoven\"\nyear: 2017\nvenue: \"NeurIPS & Friends\"\nbibtype: inproceedings\ndoi: \"10.5555/1_2\"\ncitekey: vaswani2017attention\n---\n")
+    v.set("B.md", .Note, "---\ntitle: GPT-4 Technical Report\nauthors: [OpenAI]\nyear: 2023\narxiv: \"2303.08774\"\ncitekey: openai2023gpt4\n---\n")
+    v.set("Plain.md", .Note, "not a paper")
+    let bib = nosk.bibtex.export(mut v)
+    assert bib.contains("@inproceedings{vaswani2017attention,\n  title = {{Attention Is All You Need}},\n  author = {Vaswani, Ashish and van Beethoven, Ludwig},\n  year = {2017},\n  booktitle = {NeurIPS \\& Friends},\n  doi = {10.5555/1_2},\n}")
+    assert bib.contains("@misc{openai2023gpt4,\n  title = {{GPT-4 Technical Report}},\n  author = {{OpenAI}},\n  year = {2023},\n  eprint = {2303.08774},\n  archiveprefix = {arXiv},\n}")
+    let back = nosk.bibtex.parse(bib)
+    assert back.len() == 2
+    let p = nosk.bibtex.paper_of(back[1])
+    assert p.title == "Attention Is All You Need"
+    assert p.authors == ["Ashish Vaswani", "Ludwig van Beethoven"]
+    assert p.venue == "NeurIPS & Friends"
+    assert p.doi == "10.5555/1_2"
+}

@@ -92,6 +92,13 @@ cd frontend && npm run vendor                                             # refr
   goes into the core vault (`setPaper`, pages joined by `\f`), so full-text hits carry a page.
   Desktop reads every PDF and notes new ones on `changed`; the browser reads on open or on
   request. Crossref/DataCite lookups are opt-in (`papersLookup`) and the only outside calls.
+- **Citations** (core `cite.blood`, `bibtex.blood`): pandoc syntax. The core vault indexes each
+  note's `citekey` property (first path wins) and resolves, formats (`citeAt`), lists
+  (`citeRefs`) and suggests (`citeSuggest`) citations; citations are also `Cite` links, so
+  backlinks and the graph see them. `render.js` gets them through `useCitations()` (set in
+  `app.js`) and appends a References section; `showFile` loads the core vault first when the
+  note has an `@`. A bare `@word` is a citation only when a note has that citekey. BibTeX
+  import/export is `importBibtex`/`bibtex` on `CoreVault`, driven from the Papers view.
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

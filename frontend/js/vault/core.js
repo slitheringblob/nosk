@@ -212,6 +212,49 @@ export class CoreVault {
         return out;
     }
 
+    /**
+     * The citation at the start of `src` ([@key], [see @a, p. 3; @b], or @key when a note has that
+     * citekey), formatted author-date: { length, pieces: [{ text, path, tip, missing }] }, or null.
+     */
+    citeAt(src) {
+        const f = core.fields('nosk_cite_render', [this.handle], [src]);
+        if (!f.length) return null;
+        const pieces = [];
+        for (let i = 1; i < f.length; i += 4)
+            pieces.push({ text: f[i], path: f[i + 1], tip: f[i + 2], missing: f[i + 3] === '1' });
+        return { length: Number(f[0]), pieces };
+    }
+
+    /** The reference list for a note's body: [{ key, path, text }], sorted; unknown keys last. */
+    citeRefs(body) {
+        const f = core.fields('nosk_cite_refs', [this.handle], [body]);
+        const out = [];
+        for (let i = 0; i < f.length; i += 3) out.push({ key: f[i], path: f[i + 1], text: f[i + 2] });
+        return out;
+    }
+
+    /** Literature notes for the @ menu: [{ key, title, byline, path }]. */
+    citeSuggest(query, limit = 8) {
+        const f = core.fields('nosk_cite_suggest', [this.handle], [query], [limit]);
+        const out = [];
+        for (let i = 0; i < f.length; i += 4)
+            out.push({ key: f[i], title: f[i + 1], byline: f[i + 2], path: f[i + 3] });
+        return out;
+    }
+
+    /** Every literature note as BibTeX. */
+    bibtex() {
+        return core.fields('nosk_bibtex_export', [this.handle], [])[0] ?? '';
+    }
+
+    /** Notes for a .bib file's new entries: { skipped, notes: [{ path, text }] }. */
+    importBibtex(bib, { folder = '', added = '' } = {}) {
+        const f = core.fields('nosk_bibtex_import', [this.handle], [writeFields([bib, folder, added])]);
+        const notes = [];
+        for (let i = 1; i < f.length; i += 2) notes.push({ path: f[i], text: f[i + 1] });
+        return { skipped: Number(f[0] ?? 0), notes };
+    }
+
     tags() {
         const f = core.fields('nosk_tags', [this.handle], []);
         const out = [];

@@ -16,14 +16,27 @@ const SORTS = {
 
 /** One row's facts, from a library entry and the vault's text. */
 async function describe(entry, sync) {
-    const paper = entry.record?.paper || {};
-    const title = paper.title || displayName(entry.path).replace(/\.pdf$/i, '');
+    let paper = entry.record?.paper || {};
     let status = entry.note ? 'unread' : '';
+    let citekey = '';
     if (entry.note) {
         const { data } = splitFrontmatter((await sync.text(entry.note).catch(() => '')) || '');
         status = String(data.status || '');
+        citekey = String(data.citekey || '').replace(/^@/, '');
+        // A reference without a PDF: what nosk knows is in its note.
+        if (entry.ref) {
+            const names = Array.isArray(data.authors) ? data.authors : data.authors ? [data.authors] : [];
+            paper = {
+                title: data.title,
+                authors: names.map(String),
+                year: Number(data.year) || 0,
+                doi: data.doi,
+                arxiv: data.arxiv,
+            };
+        }
     }
-    const sidecar = await sync.text(sidecarPath(entry.path)).catch(() => null);
+    const title = paper.title || displayName(entry.path).replace(/\.(pdf|md)$/i, '');
+    const sidecar = entry.ref ? null : await sync.text(sidecarPath(entry.path)).catch(() => null);
     const highlights = sidecar ? (sidecar.match(/^>\s*\[!PDF/gim) || []).length : 0;
     const authors = paper.authors || [];
     return {
@@ -32,9 +45,10 @@ async function describe(entry, sync) {
         authors,
         year: paper.year || 0,
         status,
+        citekey,
         highlights,
         byline: authors.length > 2 ? `${authors[0]} et al.` : authors.join(', '),
-        search: [title, ...authors, entry.path, paper.year || '', paper.doi || '', paper.arxiv || '']
+        search: [title, ...authors, entry.path, citekey, paper.year || '', paper.doi || '', paper.arxiv || '']
             .join(' ')
             .toLowerCase(),
     };
@@ -60,11 +74,30 @@ export async function showPapers(view, { library, sync, local }) {
     );
     const createAll = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' });
     const readAll = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' });
+    const importBib = el(
+        'button',
+        {
+            type: 'button',
+            className: 'btn btn-ghost btn-sm',
+            title: 'Add references from a BibTeX file (Zotero, Google Scholar…)',
+        },
+        'import .bib',
+    );
+    const exportBib = el(
+        'button',
+        {
+            type: 'button',
+            className: 'btn btn-ghost btn-sm',
+            title: 'Write every literature note to references.bib in the vault',
+        },
+        'export .bib',
+    );
+    const bibInput = el('input', { type: 'file', accept: '.bib,.bibtex,text/x-bibtex,text/plain', hidden: true });
     const root = el(
         'article',
         { className: 'editor note papers-page' },
         el('header', { className: 'page-header' }, el('h1', { className: 'page-title' }, 'Papers'), status),
-        el('div', { className: 'papers__bar' }, filter, sortSelect, readAll, createAll),
+        el('div', { className: 'papers__bar' }, filter, sortSelect, readAll, createAll, importBib, exportBib, bibInput),
         list,
     );
     view.append(root);
@@ -76,7 +109,22 @@ export async function showPapers(view, { library, sync, local }) {
             r.title,
         );
         const actions = el('div', { className: 'papers__actions' });
-        if (r.note) actions.append(el('a', { className: 'btn btn-ghost btn-sm', href: noteHref(r.path) }, 'pdf'));
+        if (r.citekey) {
+            const cite = el(
+                'button',
+                { type: 'button', className: 'btn btn-ghost btn-sm', title: `Copy [@${r.citekey}]` },
+                'cite',
+            );
+            cite.addEventListener('click', async () => {
+                await navigator.clipboard?.writeText(`[@${r.citekey}]`).catch(() => {});
+                toast(`Copied [@${r.citekey}]`, { type: 'success' });
+            });
+            actions.append(cite);
+        }
+        if (r.ref) {
+            // A reference without a PDF: its note is all there is.
+        } else if (r.note)
+            actions.append(el('a', { className: 'btn btn-ghost btn-sm', href: noteHref(r.path) }, 'pdf'));
         else {
             const make = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, 'create note');
             make.addEventListener('click', async () => {
@@ -92,15 +140,17 @@ export async function showPapers(view, { library, sync, local }) {
             });
             actions.append(make);
         }
-        const state = r.record?.error
-            ? r.record.error === 'password'
-                ? 'locked with a password'
-                : "couldn't read it"
-            : r.record
-              ? ''
-              : r.reading
-                ? 'reading…'
-                : 'not read yet';
+        const state = r.ref
+            ? 'no PDF'
+            : r.record?.error
+              ? r.record.error === 'password'
+                  ? 'locked with a password'
+                  : "couldn't read it"
+              : r.record
+                ? ''
+                : r.reading
+                  ? 'reading…'
+                  : 'not read yet';
         return el(
             'div',
             { className: 'papers__row', dataset: { path: r.path } },
@@ -136,12 +186,12 @@ export async function showPapers(view, { library, sync, local }) {
                           { className: 'muted' },
                           rows.length
                               ? 'No paper matches.'
-                              : 'No PDFs in this vault yet. Put papers in any folder and they show up here.',
+                              : 'No papers yet. Put PDFs in any folder, or import a .bib file, and they show up here.',
                       ),
                   ]),
         );
         const noted = rows.filter((r) => r.note).length;
-        const unread = rows.filter((r) => !r.record).length;
+        const unread = rows.filter((r) => !r.record && !r.ref).length;
         const p = library.progress;
         status.textContent = [
             `${rows.length} paper${rows.length === 1 ? '' : 's'}`,
@@ -174,6 +224,35 @@ export async function showPapers(view, { library, sync, local }) {
         draw();
     });
     readAll.addEventListener('click', () => library.readAll());
+    importBib.addEventListener('click', () => bibInput.click());
+    bibInput.addEventListener('change', async () => {
+        const file = bibInput.files?.[0];
+        bibInput.value = '';
+        if (!file) return;
+        importBib.disabled = true;
+        importBib.textContent = 'importing…';
+        try {
+            const { written, skipped } = await library.importBibtex(await file.text());
+            const already = skipped ? ` (${skipped} already in the vault)` : '';
+            toast(`Imported ${written.length} reference${written.length === 1 ? '' : 's'}${already}`, {
+                type: 'success',
+            });
+        } catch (error) {
+            toast(`Couldn't import ${file.name}: ${error.message}`, { type: 'error' });
+        } finally {
+            importBib.disabled = false;
+            importBib.textContent = 'import .bib';
+            reload();
+        }
+    });
+    exportBib.addEventListener('click', async () => {
+        try {
+            const { path, entries } = await library.exportBibtex();
+            toast(`Wrote ${entries} entr${entries === 1 ? 'y' : 'ies'} to ${path}`, { type: 'success' });
+        } catch (error) {
+            toast(`Couldn't write references.bib: ${error.message}`, { type: 'error' });
+        }
+    });
     createAll.addEventListener('click', async () => {
         createAll.disabled = true;
         const todo = rows.filter((r) => !r.note);

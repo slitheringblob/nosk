@@ -18,6 +18,8 @@ graph of notes is built and laid out, and what paper a PDF is.
 | `graph.blood` | The graph view's nodes and edges: notes, attachments, tags, unresolved links, folder and tag groups, a note's neighbourhood (Blood's `graph` package) |
 | `layout.blood` | Force-directed layout: springs, Barnes–Hut repulsion, pinning for drags |
 | `papers.blood` | Paper ingest: what paper a PDF is (title, authors, year, DOI, arXiv id, abstract) from its metadata and page-1 text, citekeys, literature notes, which note belongs to which PDF |
+| `cite.blood` | Pandoc citations (`[see @key, p. 3; -@b]`, `@key`): finding them, resolving citekeys to notes, author-date formatting, the reference list, the `@` menu |
+| `bibtex.blood` | BibTeX in and out: parsing (macros, `#`, months), LaTeX to Unicode, names, import as literature notes (deduped), export |
 | `abi.blood` | The WebAssembly exports `core.js` calls |
 
 ## Build and test

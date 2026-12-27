@@ -26,6 +26,7 @@ const TEXT_EXT = new Set([
     'xml',
     'drawio',
     'log',
+    'bib',
 ]);
 const IMAGE_TYPES = {
     png: 'image/png',

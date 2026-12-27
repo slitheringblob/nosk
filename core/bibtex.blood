@@ -1,0 +1,553 @@
+namespace nosk.bibtex
+
+// BibTeX in and out. Export writes every literature note as an entry, for LaTeX, pandoc or
+// Zotero. Import reads a .bib file (Zotero, Better BibTeX, Google Scholar, a journal's "cite this"
+// button) into literature notes, with LaTeX accents decoded to Unicode, and keeps each entry's
+// key as the note's citekey so existing drafts still cite it.
+
+/// One entry: its type ("article"), key, and fields, with names in lowercase and values as
+/// written (macros expanded, LaTeX not yet decoded).
+@derive(Eq, Show)
+pub struct Entry {
+    pub kind: str
+    pub key: str
+    pub fields: Vec<(str, str)> = []
+}
+
+/// A field as written ("" if the entry has none).
+pub fn Entry.raw(e: Entry, name: str) -> str {
+    for f in e.fields {
+        if f.0 == name { return f.1.clone() }
+    }
+    ""
+}
+
+/// A field as text: LaTeX decoded, braces gone, spaces squashed.
+pub fn Entry.text(e: Entry, name: str) -> str { decode(e.raw(name)) }
+
+/// A list of names (author, editor) as "First Last" each.
+pub fn Entry.names(e: Entry, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in split_names(e.raw(name)) {
+        let n = flip(decode(part))
+        if n.len() > 0 && std.text.lower(n) != "others" { out.push(n) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- reading .bib files
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The index of what closes the `{` or `(` at `open` (or the end of `s`).
+priv fn matching(s: str, open: u64) -> u64 {
+    let n = s.len()
+    let up = s.byte(open)
+    let down: u8 = if up == '(' { ')' } else { '}' }
+    let depth: u64 = 0
+    let i = open
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == up {
+            depth += 1
+        } else if b == down {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    n
+}
+
+/// The closing `"` of a quoted value opened at `open`, skipping quotes inside braces.
+priv fn quote_end(s: str, open: u64) -> u64 {
+    let n = s.len()
+    let depth: u64 = 0
+    let i = open + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' && depth > 0 { depth -= 1 }
+        if b == '"' && depth == 0 { return i }
+        i += 1
+    }
+    n
+}
+
+priv const MONTHS: [(str, str); 12] = [
+    ("jan", "January"), ("feb", "February"), ("mar", "March"), ("apr", "April"), ("may", "May"), ("jun", "June"),
+    ("jul", "July"), ("aug", "August"), ("sep", "September"), ("oct", "October"), ("nov", "November"), ("dec", "December"),
+]
+
+priv fn macro_value(macros: Vec<(str, str)>, name: str) -> str {
+    let lower = std.text.lower(name)
+    for m in macros {
+        if m.0 == lower { return m.1.clone() }
+    }
+    for m in MONTHS {
+        if m.0 == lower { return m.1.clone() }
+    }
+    name.clone()
+}
+
+/// `name = value, …` pairs: values in braces or quotes, numbers, or macros, joined with `#`.
+priv fn fields_of(s: str, macros: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let k: u64 = 0
+    while k < n {
+        while k < n && (std.text.is_ascii_space(s.byte(k)) || s.byte(k) == ',') { k += 1 }
+        if k >= n { break }
+        let name_at = k
+        while k < n && s.byte(k) != '=' && s.byte(k) != ',' && !std.text.is_ascii_space(s.byte(k)) { k += 1 }
+        let name = std.text.lower(s[name_at..k])
+        k = skip_space(s, k)
+        if k >= n || s.byte(k) != '=' {
+            // Not "name = value": skip to the next comma.
+            while k < n && s.byte(k) != ',' { k += 1 }
+            continue
+        }
+        k += 1
+        let value = ""
+        loop {
+            k = skip_space(s, k)
+            if k >= n { break }
+            let b = s.byte(k)
+            if b == '{' {
+                let end = matching(s, k)
+                value.push(s[k + 1..std.num.min(end, n)])
+                k = end + 1
+            } else if b == '"' {
+                let end = quote_end(s, k)
+                value.push(s[k + 1..std.num.min(end, n)])
+                k = end + 1
+            } else {
+                let at = k
+                while k < n && s.byte(k) != ',' && s.byte(k) != '#' && !std.text.is_ascii_space(s.byte(k)) && s.byte(k) != '}' { k += 1 }
+                if k == at { break }
+                value.push(macro_value(macros, s[at..k].clone()))
+            }
+            k = skip_space(s, k)
+            if k < n && s.byte(k) == '#' {
+                k += 1
+                continue
+            }
+            break
+        }
+        if name.len() > 0 { out.push((name, value)) }
+    }
+    out
+}
+
+/// Every entry of a .bib file, in order. `@string` macros are expanded; `@comment` and
+/// `@preamble` are skipped, as is anything outside an entry.
+pub fn parse(bib: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let macros: Vec<(str, str)> = []
+    let n = bib.len()
+    let i: u64 = 0
+    while i < n {
+        if bib.byte(i) != '@' {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < n && std.text.is_ascii_alpha(bib.byte(j)) { j += 1 }
+        let kind = std.text.lower(bib[i + 1..j])
+        j = skip_space(bib, j)
+        if kind.len() == 0 || j >= n || (bib.byte(j) != '{' && bib.byte(j) != '(') {
+            i = j
+            continue
+        }
+        let end = matching(bib, j)
+        let body = bib[j + 1..std.num.min(end, n)].clone()
+        i = end + 1
+        if kind == "comment" || kind == "preamble" { continue }
+        if kind == "string" {
+            for f in fields_of(body, macros) { macros.push((f.0.clone(), f.1.clone())) }
+            continue
+        }
+        let comma = std.bytes.find_byte_opt(body, ',') ?? body.len()
+        let key = body[..comma].trim().clone()
+        if key.len() == 0 { continue }
+        let rest = if comma < body.len() { body[comma + 1..].clone() } else { "" }
+        out.push(Entry { kind, key, fields: fields_of(rest, macros) })
+    }
+    out
+}
+
+/// A names field split at " and " outside braces ("{Barnes and Noble}" is one name).
+priv fn split_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '{' { depth += 1 }
+        if b == '}' && depth > 0 { depth -= 1 }
+        if depth == 0 && i + 5 <= n && std.text.is_ascii_space(b) && std.text.lower(raw[i + 1..i + 4]) == "and" && std.text.is_ascii_space(raw.byte(i + 4)) {
+            out.push(raw[start..i].clone())
+            start = i + 5
+            i += 5
+            continue
+        }
+        i += 1
+    }
+    out.push(raw[start..n].clone())
+    out
+}
+
+/// "Last, First" (or "Last, Jr., First") as "First Last"; anything else as it is.
+priv fn flip(name: str) -> str {
+    let parts: Vec<str> = []
+    for p in name.split(",") { parts.push(p.trim().clone()) }
+    if parts.len() == 2 && parts[1].len() > 0 { return "${parts[1]} ${parts[0]}" }
+    if parts.len() == 3 && parts[2].len() > 0 { return "${parts[2]} ${parts[0]} ${parts[1]}" }
+    nosk.papers.squash(name)
+}
+
+// ---------------------------------------------------------------- LaTeX to Unicode
+
+priv const ACCENTED: [(str, str); 96] = [
+    ("\"a", "ä"), ("\"e", "ë"), ("\"i", "ï"), ("\"o", "ö"), ("\"u", "ü"), ("\"y", "ÿ"), ("\"A", "Ä"), ("\"E", "Ë"), ("\"I", "Ï"), ("\"O", "Ö"), ("\"U", "Ü"), ("\"Y", "Ÿ"),
+    ("'a", "á"), ("'e", "é"), ("'i", "í"), ("'o", "ó"), ("'u", "ú"), ("'y", "ý"), ("'c", "ć"), ("'n", "ń"), ("'s", "ś"), ("'z", "ź"),
+    ("'A", "Á"), ("'E", "É"), ("'I", "Í"), ("'O", "Ó"), ("'U", "Ú"), ("'Y", "Ý"), ("'C", "Ć"), ("'N", "Ń"), ("'S", "Ś"), ("'Z", "Ź"),
+    ("`a", "à"), ("`e", "è"), ("`i", "ì"), ("`o", "ò"), ("`u", "ù"), ("`A", "À"), ("`E", "È"), ("`I", "Ì"), ("`O", "Ò"), ("`U", "Ù"),
+    ("^a", "â"), ("^e", "ê"), ("^i", "î"), ("^o", "ô"), ("^u", "û"), ("^A", "Â"), ("^E", "Ê"), ("^I", "Î"), ("^O", "Ô"), ("^U", "Û"),
+    ("~a", "ã"), ("~n", "ñ"), ("~o", "õ"), ("~A", "Ã"), ("~N", "Ñ"), ("~O", "Õ"),
+    ("=a", "ā"), ("=e", "ē"), ("=i", "ī"), ("=o", "ō"), ("=u", "ū"),
+    (".z", "ż"), (".e", "ė"), (".Z", "Ż"), (".I", "İ"),
+    ("cc", "ç"), ("cs", "ş"), ("cC", "Ç"), ("cS", "Ş"),
+    ("vc", "č"), ("vs", "š"), ("vz", "ž"), ("vr", "ř"), ("ve", "ě"), ("vn", "ň"), ("vC", "Č"), ("vS", "Š"), ("vZ", "Ž"), ("vR", "Ř"),
+    ("ua", "ă"), ("ug", "ğ"), ("uA", "Ă"), ("uG", "Ğ"),
+    ("Ho", "ő"), ("Hu", "ű"), ("HO", "Ő"), ("HU", "Ű"),
+    ("ra", "å"), ("rA", "Å"), ("ru", "ů"),
+    ("ka", "ą"), ("ke", "ę"), ("kA", "Ą"), ("kE", "Ę"),
+]
+
+priv const SYMBOLS: [(str, str); 23] = [
+    ("ss", "ß"), ("o", "ø"), ("O", "Ø"), ("ae", "æ"), ("AE", "Æ"), ("oe", "œ"), ("OE", "Œ"), ("aa", "å"),
+    ("AA", "Å"), ("l", "ł"), ("L", "Ł"), ("i", "ı"), ("j", "ȷ"), ("textendash", "–"), ("textemdash", "—"), ("dag", "†"),
+    // Logos, which titles use (The {\TeX}book).
+    ("TeX", "TeX"), ("LaTeX", "LaTeX"), ("LaTeXe", "LaTeX2ε"), ("BibTeX", "BibTeX"), ("XeTeX", "XeTeX"), ("LuaTeX", "LuaTeX"),
+    ("METAFONT", "METAFONT"),
+]
+
+/// `base` with the accent LaTeX writes as `accent` ("\"" and "u" give "ü"); `base` unchanged if
+/// the pair isn't known. A dotless i ("\i") takes accents like an i.
+priv fn compose(accent: str, base: str) -> str {
+    let b = if base == "\\i" || base == "ı" { "i" } else { base.clone() }
+    let want = "$accent$b"
+    for pair in ACCENTED {
+        if pair.0 == want { return pair.1.clone() }
+    }
+    b
+}
+
+/// The letter an accent applies to at `at`: "x", "{x}" or "{\i}". Returns it and where it ends.
+priv fn accent_base(s: str, at: u64) -> (str, u64) {
+    let n = s.len()
+    let i = at
+    while i < n && s.byte(i) == ' ' { i += 1 }
+    if i >= n { return ("", n) }
+    if s.byte(i) == '{' {
+        let end = matching(s, i)
+        let inner = s[i + 1..std.num.min(end, n)].trim().clone()
+        return (inner, std.num.min(end + 1, n))
+    }
+    if s.byte(i) == '\\' && i + 1 < n && (s.byte(i + 1) == 'i' || s.byte(i + 1) == 'j') { return (s[i..i + 2].clone(), i + 2) }
+    let w = std.num.min(std.text.scalar_len(s.byte(i)), n - i)
+    (s[i..i + w].clone(), i + w)
+}
+
+priv fn symbol(name: str) -> Option<str> {
+    for pair in SYMBOLS {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// A BibTeX value as plain text: accents and symbols to Unicode, `\&` and friends to the
+/// character, `--` to a dash, other commands (`\emph{x}`) to their argument, braces dropped.
+pub fn decode(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let c = s.byte(i + 1)
+            if c == '&' || c == '%' || c == '$' || c == '#' || c == '_' || c == '{' || c == '}' || c == ' ' {
+                out.push(s[i + 1..i + 2])
+                i += 2
+                continue
+            }
+            if c == '"' || c == '\'' || c == '`' || c == '^' || c == '~' || c == '=' || c == '.' {
+                let (base, end) = accent_base(s, i + 2)
+                out.push(compose(s[i + 1..i + 2], base))
+                i = end
+                continue
+            }
+            if std.text.is_ascii_alpha(c) {
+                let j = i + 1
+                while j < n && std.text.is_ascii_alpha(s.byte(j)) { j += 1 }
+                let name = s[i + 1..j].clone()
+                // A letter accent (\c{c}, \v s) or a symbol (\ss, \o); others give their argument.
+                if name.len() == 1 && (name == "c" || name == "v" || name == "u" || name == "H" || name == "r" || name == "k") && j < n && (s.byte(j) == '{' || s.byte(j) == ' ') {
+                    let (base, end) = accent_base(s, j)
+                    out.push(compose(name, base))
+                    i = end
+                    continue
+                }
+                if symbol(name) is .Some(sym) {
+                    out.push(sym)
+                    // TeX eats the space after a command word; an empty {} ends it too.
+                    let k = j
+                    if k + 1 < n && s.byte(k) == '{' && s.byte(k + 1) == '}' {
+                        k += 2
+                    } else {
+                        while k < n && s.byte(k) == ' ' { k += 1 }
+                    }
+                    i = k
+                    continue
+                }
+                i = j
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == '{' || b == '}' {
+            i += 1
+            continue
+        }
+        if b == '~' {
+            out.push(" ")
+            i += 1
+            continue
+        }
+        if b == '-' && i + 2 < n && s.byte(i + 1) == '-' && s.byte(i + 2) == '-' {
+            out.push("—")
+            i += 3
+            continue
+        }
+        if b == '-' && i + 1 < n && s.byte(i + 1) == '-' {
+            out.push("–")
+            i += 2
+            continue
+        }
+        let w = std.num.min(std.text.scalar_len(b), n - i)
+        out.push(s[i..i + w])
+        i += w
+    }
+    nosk.papers.squash(out)
+}
+
+// ---------------------------------------------------------------- entries as papers
+
+/// What a literature note keeps of an entry.
+pub fn paper_of(e: Entry) -> nosk.papers.Paper {
+    let year_text = e.text("year")
+    let date = e.text("date")
+    let y = if year_text.len() >= 4 { year_text[..4].clone() } else if date.len() >= 4 { date[..4].clone() } else { "" }
+    let doi = clean_doi(e.text("doi"))
+    let prefix = std.text.lower(e.text("archiveprefix"))
+    let eprint_type = std.text.lower(e.text("eprinttype"))
+    let arxiv = if prefix == "arxiv" || eprint_type == "arxiv" {
+        e.text("eprint")
+    } else if std.text.lower(doi).starts_with("10.48550/arxiv.") {
+        doi[15..].clone()
+    } else {
+        nosk.papers.find_arxiv("${e.text("journal")} ${e.text("url")}")
+    }
+    let venue = first_text(e, ["journal", "journaltitle", "booktitle"])
+    let kind = e.kind
+    let place = if venue.len() == 0 && (kind == "book" || kind == "inbook") { e.text("publisher") } else { venue }
+    nosk.papers.Paper {
+        title: e.text("title"),
+        authors: e.names("author"),
+        year: std.num.parse_u64(y) ?? 0,
+        doi,
+        arxiv,
+        summary: e.text("abstract"),
+        venue: if std.text.lower(place).starts_with("arxiv") { "" } else { place },
+        url: e.text("url"),
+        bibtype: kind.clone(),
+    }
+}
+
+priv fn first_text(e: Entry, names: Vec<str>) -> str {
+    for name in names {
+        let t = e.text(name)
+        if t.len() > 0 { return t }
+    }
+    ""
+}
+
+/// A DOI without "https://doi.org/" or "doi:" in front.
+priv fn clean_doi(raw: str) -> str {
+    let d = raw.trim()
+    let lower = std.text.lower(d)
+    for p in ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"] {
+        if lower.starts_with(p) { return d[p.len()..].trim().clone() }
+    }
+    d.clone()
+}
+
+/// The file name of the first PDF an entry's `file` field names (Zotero writes
+/// "Full Text PDF:path/to/paper.pdf:application/pdf", others just a path).
+priv fn pdf_name(e: Entry) -> str {
+    let raw = e.raw("file")
+    for part in raw.split(";") {
+        let lower = std.text.lower(part)
+        let at = lower.find(".pdf") catch { NotFound => continue }
+        let head = part[..at + 4]
+        // The path starts after the last ":" that isn't a Windows drive ("C:\").
+        let start: u64 = 0
+        for i in 0..head.len() {
+            let b = head.byte(i)
+            if b == '/' || b == '\\' || (b == ':' && !(i == start + 1 && i + 1 < head.len() && head.byte(i + 1) == '\\')) { start = i + 1 }
+        }
+        return head[start..].clone()
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- the vault
+
+/// New literature notes for the entries of `bib` the vault doesn't have yet (no note with the
+/// same citekey, DOI or arXiv id), each as (suggested path, note text), and how many it skipped.
+/// Notes go in `folder`; an entry's PDF is linked when the vault has a file of that name.
+pub fn import(mut v: nosk.vault.Vault, bib: str, folder: str, added: str) -> (Vec<(str, str)>, u64) {
+    let keys: Vec<str> = []
+    let ids: Vec<str> = []
+    for pair in v.citekeys() {
+        keys.push(pair.0.clone())
+        let r = nosk.cite.resolve(mut v, pair.0)
+        if r.doi.len() > 0 { ids.push(std.text.lower(r.doi)) }
+        if r.arxiv.len() > 0 { ids.push(std.text.lower(r.arxiv)) }
+    }
+    let pdfs: Vec<str> = []
+    for f in v.files() {
+        if std.text.lower(f.path).ends_with(".pdf") { pdfs.push(f.path.clone()) }
+    }
+    let dir = folder.trim()
+    let prefix = if dir.len() == 0 || dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    let out: Vec<(str, str)> = []
+    let names: Vec<str> = []
+    let skipped: u64 = 0
+    for e in parse(bib) {
+        let p = paper_of(e)
+        let doi = std.text.lower(p.doi)
+        let arxiv = std.text.lower(p.arxiv)
+        if keys.contains(e.key) || (doi.len() > 0 && ids.contains(doi)) || (arxiv.len() > 0 && ids.contains(arxiv)) {
+            skipped += 1
+            continue
+        }
+        keys.push(e.key.clone())
+        if doi.len() > 0 { ids.push(doi) }
+        if arxiv.len() > 0 { ids.push(arxiv) }
+        let pdf = find_pdf(pdfs, pdf_name(e))
+        let links = nosk.papers.NoteLinks { pdf: pdf.clone(), highlights: if pdf.len() > 0 { "$pdf.annotations" } else { "" }, added: added.clone() }
+        let base = nosk.papers.note_name(p.title)
+        let name = if base.len() == 0 { e.key.clone() } else if names.contains(base) { "$base (${e.key})" } else { base }
+        names.push(name.clone())
+        out.push(("$prefix$name.md", nosk.papers.note(p, e.key, links)))
+    }
+    (out, skipped)
+}
+
+priv fn find_pdf(pdfs: Vec<str>, name: str) -> str {
+    if name.len() == 0 { return "" }
+    let want = std.text.lower(name)
+    for p in pdfs {
+        if std.text.lower(nosk.links.base_of(p)) == want { return p.clone() }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- export
+
+/// Every literature note as a BibTeX entry, by citekey.
+pub fn export(mut v: nosk.vault.Vault) -> str {
+    let refs: Vec<nosk.cite.Ref> = []
+    for pair in v.citekeys() { refs.push(nosk.cite.resolve(mut v, pair.0)) }
+    refs.sort_by { a, b => a.key.cmp(b.key) }
+    let out = ""
+    for r in refs {
+        out.push(entry(r))
+        out.push("\n")
+    }
+    out
+}
+
+/// One work as a BibTeX entry. The title is double-braced so styles keep its capitals.
+pub fn entry(r: nosk.cite.Ref) -> str {
+    let kind = if r.bibtype.len() > 0 { r.bibtype.clone() } else if r.venue.len() > 0 { "article" } else { "misc" }
+    let out = "@$kind{${r.key},\n"
+    if r.title.len() > 0 { out.push("  title = {{${escape(r.title)}}},\n") }
+    if r.authors.len() > 0 {
+        let names: Vec<str> = []
+        for a in r.authors { names.push(bib_name(a)) }
+        out.push("  author = {${std.text.join(names, " and ")}},\n")
+    }
+    if r.year.len() > 0 { out.push("  year = {${escape(r.year)}},\n") }
+    if r.venue.len() > 0 {
+        let field = if kind == "article" { "journal" } else if kind == "inproceedings" || kind == "incollection" || kind == "conference" { "booktitle" } else if kind == "book" { "publisher" } else { "howpublished" }
+        out.push("  $field = {${escape(r.venue)}},\n")
+    }
+    if r.doi.len() > 0 { out.push("  doi = {${plain(r.doi)}},\n") }
+    if r.arxiv.len() > 0 { out.push("  eprint = {${plain(r.arxiv)}},\n  archiveprefix = {arXiv},\n") }
+    if r.url.len() > 0 { out.push("  url = {${plain(r.url)}},\n") }
+    out.push("}\n")
+    out
+}
+
+/// "Ashish Vaswani" as "Vaswani, Ashish"; a one-word name (an organisation) braced.
+priv fn bib_name(full: str) -> str {
+    let name = nosk.papers.squash(full)
+    let last = nosk.cite.last_name(name)
+    if last.len() >= name.len() { return "{${escape(name)}}" }
+    let given = name[..name.len() - last.len()].trim()
+    "${escape(last)}, ${escape(given)}"
+}
+
+/// Text with BibTeX's special characters escaped and braces removed.
+priv fn escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' || b == '%' || b == '$' || b == '#' || b == '_' {
+            out.push("\\")
+            out.push(s[i..i + 1])
+            i += 1
+            continue
+        }
+        if b == '{' || b == '}' || b == '\\' {
+            i += 1
+            continue
+        }
+        let w = std.num.min(std.text.scalar_len(b), s.len() - i)
+        out.push(s[i..i + w])
+        i += w
+    }
+    out
+}
+
+/// A DOI or URL: only braces removed (LaTeX reads these fields verbatim).
+priv fn plain(s: str) -> str { std.text.replace(std.text.replace(s, "{", ""), "}", "") }

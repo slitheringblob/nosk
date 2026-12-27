@@ -14,6 +14,11 @@ pub struct Paper {
     pub arxiv: str = ""
     /// The abstract, as one paragraph.
     pub summary: str = ""
+    /// Where it was published (a journal, proceedings or publisher), from BibTeX.
+    pub venue: str = ""
+    pub url: str = ""
+    /// Its BibTeX entry type ("article", "inproceedings"…), when it came from BibTeX.
+    pub bibtype: str = ""
 }
 
 /// One line of the first page: its text and font size (in tenths of a point), top to bottom.
@@ -542,8 +547,9 @@ pub fn note_name(title: str) -> str {
 
 /// Where a literature note points, and when the paper was added ("YYYY-MM-DD", or "").
 pub struct NoteLinks {
-    pub pdf: str
-    pub highlights: str
+    /// The PDF ("" for a reference without one, such as one imported from BibTeX).
+    pub pdf: str = ""
+    pub highlights: str = ""
     pub added: str = ""
 }
 
@@ -562,17 +568,22 @@ pub fn note(p: Paper, key: str, links: NoteLinks) -> str {
     if p.year > 0 { out.push("year: ${p.year}\n") }
     if p.doi.len() > 0 { out.push("doi: ${yaml(p.doi)}\n") }
     if p.arxiv.len() > 0 { out.push("arxiv: ${yaml(p.arxiv)}\n") }
+    if p.venue.len() > 0 { out.push("venue: ${yaml(p.venue)}\n") }
+    if p.url.len() > 0 { out.push("url: ${yaml(p.url)}\n") }
+    if p.bibtype.len() > 0 { out.push("bibtype: ${p.bibtype}\n") }
     out.push("citekey: $key\n")
-    out.push("pdf: \"[[$pdf_path]]\"\n")
+    if pdf_path.len() > 0 { out.push("pdf: \"[[$pdf_path]]\"\n") }
     out.push("status: unread\n")
     if added.len() > 0 { out.push("added: $added\n") }
     out.push("tags:\n  - paper\n---\n\n")
-    out.push("# ${if p.title.len() > 0 { p.title.clone() } else { nosk.links.display_name(pdf_path) }}\n\n")
+    let heading = if p.title.len() > 0 { p.title.clone() } else if pdf_path.len() > 0 { nosk.links.display_name(pdf_path) } else { key.clone() }
+    out.push("# $heading\n\n")
     let byline: Vec<str> = []
     if p.authors.len() > 0 {
         let names = if p.authors.len() > 6 { "${p.authors[0]} et al." } else { std.text.join(p.authors, ", ") }
         byline.push(names)
     }
+    if p.venue.len() > 0 { byline.push("*${p.venue}*") }
     if p.year > 0 {
         let y = ""
         y.push_u64(p.year)
@@ -581,7 +592,8 @@ pub fn note(p: Paper, key: str, links: NoteLinks) -> str {
     if p.doi.len() > 0 { byline.push("[doi](https://doi.org/${p.doi})") }
     if p.arxiv.len() > 0 { byline.push("[arXiv](https://arxiv.org/abs/${p.arxiv})") }
     if byline.len() > 0 { out.push("${std.text.join(byline, " · ")}\n\n") }
-    out.push("Read it: [[$pdf_path]] · Highlights: [[$highlights_path]]\n\n")
+    if pdf_path.len() > 0 { out.push("Read it: [[$pdf_path]] · Highlights: [[$highlights_path]]\n\n") }
+    out.push("Cite it: `[@$key]`\n\n")
     if p.summary.len() > 0 { out.push("## Abstract\n\n> ${p.summary}\n\n") }
     out.push("## Notes\n\n")
     out

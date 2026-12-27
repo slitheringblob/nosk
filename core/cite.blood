@@ -1,0 +1,549 @@
+namespace nosk.cite
+
+// Citations in notes, in pandoc's syntax: [@key], [see @key, p. 3; @other], [-@key], and @key in
+// running text. A key names the literature note whose `citekey` property is that key. The core
+// formats citations author-date ("(Vaswani et al., 2017, p. 3)") and builds a note's reference
+// list. pandoc reads the same notes, so a draft written here renders the same way there.
+
+/// One work in a citation.
+@derive(Eq, Show)
+pub struct Item {
+    pub key: str
+    /// Text before the key, inside the brackets ("see").
+    pub prefix: str = ""
+    /// Text after it, without the comma: the locator and anything else ("p. 3").
+    pub suffix: str = ""
+    /// `[-@key]`: the year without the author.
+    pub suppress_author: bool = false
+}
+
+/// A citation in a note, at bytes [start, end): bracketed (`[@a; @b]`) or in the text (`@a`, or
+/// `@a [p. 3]`).
+@derive(Eq, Show)
+pub struct Citation {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub items: Vec<Item> = []
+    pub bracketed: bool = false
+}
+
+// ---------------------------------------------------------------- reading citations
+
+priv fn key_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
+
+priv fn key_punct(b: u8) -> bool {
+    b == ':' || b == '.' || b == '#' || b == '$' || b == '%' || b == '&' || b == '-' || b == '+' || b == '?' || b == '<' || b == '>' || b == '~' || b == '/'
+}
+
+/// Where a citekey starting at `at` ends (`at` itself when there is none): letters, digits and
+/// `_`, with punctuation only inside ("doe99:intro" but not "doe99.").
+priv fn key_end(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n || !key_char(s.byte(at)) { return at }
+    let j = at
+    let last = at
+    while j < n && (key_char(s.byte(j)) || key_punct(s.byte(j))) {
+        if key_char(s.byte(j)) { last = j + 1 }
+        j += 1
+    }
+    last
+}
+
+/// The `]` closing the `[` at `open`, on the same paragraph, with no `[` in between.
+priv fn close_of(s: str, open: u64) -> Option<u64> {
+    let n = s.len()
+    let j = open + 1
+    while j < n && j < open + 500 {
+        let b = s.byte(j)
+        if b == ']' { return .Some(j) }
+        if b == '[' { return .None }
+        if b == '\n' && j + 1 < n && s.byte(j + 1) == '\n' { return .None }
+        j += 1
+    }
+    .None
+}
+
+/// `[text](url)` and `[text][ref]` are links, not citations.
+priv fn link_follows(s: str, at: u64) -> bool { at < s.len() && (s.byte(at) == '(' || s.byte(at) == '[') }
+
+/// Text squashed to single spaces, without a leading comma.
+priv fn tidy_suffix(s: str) -> str {
+    let t = nosk.papers.squash(s)
+    if t.starts_with(",") { nosk.papers.squash(t[1..]) } else { t }
+}
+
+/// One `prefix -@key suffix` part of a bracketed citation.
+priv fn item_of(part: str) -> Option<Item> {
+    let n = part.len()
+    let i: u64 = 0
+    while i < n {
+        if part.byte(i) == '@' {
+            let dash = i > 0 && part.byte(i - 1) == '-'
+            let before = if dash { i - 1 } else { i }
+            let starts = before == 0 || std.text.is_ascii_space(part.byte(before - 1))
+            let end = key_end(part, i + 1)
+            if starts && end > i + 1 {
+                return .Some(Item {
+                    key: part[i + 1..end].clone(),
+                    prefix: nosk.papers.squash(part[..before]),
+                    suffix: tidy_suffix(part[end..]),
+                    suppress_author: dash,
+                })
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bracketed_at(s: str, at: u64) -> Option<Citation> {
+    let n = s.len()
+    if at + 1 < n && s.byte(at + 1) == '[' { return .None }
+    if at > 0 && (s.byte(at - 1) == '[' || s.byte(at - 1) == '!' || s.byte(at - 1) == '\\') { return .None }
+    let .Some(close) = close_of(s, at) else { return .None }
+    if link_follows(s, close + 1) { return .None }
+    let inner = s[at + 1..close].clone()
+    if !inner.contains("@") { return .None }
+    let items: Vec<Item> = []
+    for part in inner.split(";") {
+        let .Some(item) = item_of(part) else { return .None }
+        items.push(item)
+    }
+    if items.is_empty() { return .None }
+    .Some(Citation { start: at, end: close + 1, items, bracketed: true })
+}
+
+/// What may come right before an `@key` in running text: not a word (so emails aren't
+/// citations), nor a path or URL ("medium.com/@user").
+priv fn bare_may_follow(b: u8) -> bool {
+    !(key_char(b) || b == '/' || b == ':' || b == '.' || b == '@' || b == '\\' || b == '`' || b == '[' || b == '-')
+}
+
+priv fn bare_at(s: str, at: u64) -> Option<Citation> {
+    if at > 0 && !bare_may_follow(s.byte(at - 1)) { return .None }
+    let end = key_end(s, at + 1)
+    if end == at + 1 { return .None }
+    let item = Item { key: s[at + 1..end].clone() }
+    let stop = end
+    // "@key [p. 33]": a locator in brackets, after one space.
+    if end + 1 < s.len() && s.byte(end) == ' ' && s.byte(end + 1) == '[' {
+        if close_of(s, end + 1) is .Some(close) {
+            let inner = s[end + 2..close]
+            if !inner.contains("@") && !link_follows(s, close + 1) {
+                item.suffix = tidy_suffix(inner)
+                stop = close + 1
+            }
+        }
+    }
+    .Some(Citation { start: at, end: stop, items: [item], bracketed: false })
+}
+
+/// The citation starting at byte `at` of `text`, if one does.
+pub fn citation_at(text: str, at: u64) -> Option<Citation> {
+    if at >= text.len() { return .None }
+    let b = text.byte(at)
+    if b == '[' { return bracketed_at(text, at) }
+    if b == '@' { return bare_at(text, at) }
+    .None
+}
+
+/// The next run of exactly `ticks` backticks at or after `from`.
+priv fn find_run(s: str, from: u64, ticks: u64) -> Option<u64> {
+    let n = s.len()
+    let j = from
+    while j < n {
+        if s.byte(j) == '`' {
+            let k = j
+            while k < n && s.byte(k) == '`' { k += 1 }
+            if k - j == ticks { return .Some(j) }
+            j = k
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+/// Every citation in `text`, in order, outside code (spans and fences) and [[wikilinks]].
+pub fn citations(text: str) -> Vec<Citation> {
+    let out: Vec<Citation> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '`' {
+            let run = i
+            while i < n && text.byte(i) == '`' { i += 1 }
+            let ticks = i - run
+            if find_run(text, i, ticks) is .Some(close) { i = close + ticks }
+            continue
+        }
+        if b == '[' && i + 1 < n && text.byte(i + 1) == '[' {
+            let close = std.text.find_from(text, "]]", i + 2) catch { NotFound => n }
+            i = std.num.min(close + 2, n)
+            continue
+        }
+        if b == '[' || b == '@' {
+            match citation_at(text, i) {
+                .Some(c) => {
+                    i = c.end
+                    out.push(c)
+                    continue
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The keys `text` cites, once each, in order.
+pub fn keys_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in citations(text) {
+        for item in c.items {
+            if !out.contains(item.key) { out.push(item.key.clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- what a key names
+
+/// A work as a reference list needs it, from its literature note's properties.
+@derive(Eq, Show)
+pub struct Ref {
+    pub key: str
+    /// The literature note ("" when no note has this citekey).
+    pub path: str = ""
+    pub authors: Vec<str> = []
+    pub year: str = ""
+    pub title: str = ""
+    pub venue: str = ""
+    pub doi: str = ""
+    pub arxiv: str = ""
+    pub url: str = ""
+    pub bibtype: str = ""
+}
+
+/// The `Ref` for `key`, from the note at `path` with properties `props`.
+pub fn ref_of(key: str, path: str, props: nosk.note.Props) -> Ref {
+    let venue = text_prop(props, "venue")
+    Ref {
+        key: key.clone(),
+        path: path.clone(),
+        authors: names_prop(props),
+        year: text_prop(props, "year"),
+        title: text_prop(props, "title"),
+        venue: if venue.len() > 0 { venue } else { text_prop(props, "journal") },
+        doi: text_prop(props, "doi"),
+        arxiv: text_prop(props, "arxiv"),
+        url: text_prop(props, "url"),
+        bibtype: text_prop(props, "bibtype"),
+    }
+}
+
+/// What `key` names in the vault: its literature note's `Ref`, or one with no path.
+pub fn resolve(mut v: nosk.vault.Vault, key: str) -> Ref {
+    let .Some(path) = v.cite_target(key) else { return Ref { key: key.clone() } }
+    let text = v.text(path) ?? ""
+    ref_of(key, path, nosk.note.split_frontmatter(text).props)
+}
+
+priv fn text_prop(p: nosk.note.Props, key: str) -> str {
+    match p.get(key) {
+        .Some(.Text(t)) => clean_name(t)
+        .Some(.List(items)) => if items.len() > 0 { clean_name(items[0]) } else { "" }
+        .None => ""
+    }
+}
+
+/// `authors` (or `author`): a list, or one line of names.
+priv fn names_prop(p: nosk.note.Props) -> Vec<str> {
+    let value = p.get("authors") ?? (p.get("author") ?? .Text(""))
+    let out: Vec<str> = []
+    match value {
+        .List(items) => {
+            for a in items {
+                let name = clean_name(a)
+                if name.len() > 0 { out.push(name) }
+            }
+        }
+        .Text(t) => {
+            for a in nosk.papers.split_authors(t) { out.push(clean_name(a)) }
+        }
+    }
+    out
+}
+
+/// A property value without wikilink brackets ("[[Ada Lovelace]]" or "[[Ada|A. L.]]").
+priv fn clean_name(s: str) -> str {
+    let t = nosk.papers.squash(s)
+    if t.starts_with("[[") && t.ends_with("]]") {
+        let inner = t[2..t.len() - 2]
+        let bar = std.bytes.find_byte_opt(inner, '|') ?? inner.len()
+        return inner[..bar].trim().clone()
+    }
+    t
+}
+
+// ---------------------------------------------------------------- formatting
+
+priv const PARTICLES: [str; 16] = ["van", "von", "de", "der", "den", "del", "della", "di", "da", "du", "le", "la", "ten", "ter", "dos", "das"]
+
+priv fn is_particle(w: str) -> bool {
+    for p in PARTICLES {
+        if p == w { return true }
+    }
+    false
+}
+
+/// The family name: "Ashish Vaswani" is "Vaswani", "Ludwig van Beethoven" is "van Beethoven",
+/// "Vaswani, Ashish" is "Vaswani".
+pub fn last_name(full: str) -> str {
+    let name = nosk.papers.squash(full)
+    if std.bytes.find_byte_opt(name, ',') is .Some(c) { return name[..c].trim().clone() }
+    let words: Vec<str> = []
+    for w in name.split(" ") {
+        if w.len() > 0 { words.push(w.clone()) }
+    }
+    if words.len() == 0 { return name }
+    let start = words.len() - 1
+    while start > 0 && is_particle(words[start - 1]) { start -= 1 }
+    let parts: Vec<str> = []
+    for i in start..words.len() { parts.push(words[i].clone()) }
+    std.text.join(parts, " ")
+}
+
+/// "Vaswani", "Vaswani & Shazeer" ("and" in running text), "Vaswani et al."; a short title when
+/// there are no authors.
+pub fn short_authors(r: Ref, narrative: bool) -> str {
+    let n = r.authors.len()
+    if n == 0 { return if r.title.len() > 0 { short_title(r.title) } else { r.key.clone() } }
+    let first = last_name(r.authors[0])
+    if n == 1 { return first }
+    if n == 2 {
+        let and = if narrative { "and" } else { "&" }
+        return "$first $and ${last_name(r.authors[1])}"
+    }
+    "$first et al."
+}
+
+/// The first four words of a title, in quotes.
+priv fn short_title(title: str) -> str {
+    let words: Vec<str> = []
+    let more = for w in nosk.papers.squash(title).split(" ") {
+        if words.len() == 4 { break true }
+        words.push(w.clone())
+    } else {
+        false
+    }
+    let t = std.text.join(words, " ")
+    if more { "“$t…”" } else { "“$t”" }
+}
+
+pub fn year_of(r: Ref) -> str { if r.year.len() > 0 { r.year.clone() } else { "n.d." } }
+
+/// A piece of a formatted citation: its text and, for the part that names a work, the note it
+/// links to with the full reference as a tooltip. `missing` marks a key no note has.
+@derive(Eq, Show)
+pub struct Piece {
+    pub text: str
+    pub path: str = ""
+    pub tip: str = ""
+    pub missing: bool = false
+}
+
+/// `c` formatted author-date, with `refs[i]` what `c.items[i]` names: "(see Vaswani et al.,
+/// 2017, p. 3; He et al., 2016)" in brackets, "Vaswani et al. (2017, p. 3)" in running text.
+pub fn format(c: Citation, refs: Vec<Ref>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if !c.bracketed {
+        let item = c.items[0]
+        let r = refs[0]
+        if r.path.len() == 0 { return [Piece { text: "@${item.key}", missing: true, tip: "No note has the citekey ${item.key}" }] }
+        let inner = year_of(r)
+        if item.suffix.len() > 0 { inner.push(", ${item.suffix}") }
+        out.push(Piece { text: "${short_authors(r, true)} ($inner)", path: r.path.clone(), tip: reference(r) })
+        return out
+    }
+    out.push(Piece { text: "(" })
+    for i in 0..c.items.len() {
+        let item = c.items[i]
+        let r = refs[i]
+        if i > 0 { out.push(Piece { text: "; " }) }
+        if item.prefix.len() > 0 { out.push(Piece { text: "${item.prefix} " }) }
+        if r.path.len() == 0 {
+            out.push(Piece { text: "@${item.key}", missing: true, tip: "No note has the citekey ${item.key}" })
+        } else {
+            let label = if item.suppress_author { year_of(r) } else { "${short_authors(r, false)}, ${year_of(r)}" }
+            out.push(Piece { text: label, path: r.path.clone(), tip: reference(r) })
+        }
+        if item.suffix.len() > 0 { out.push(Piece { text: ", ${item.suffix}" }) }
+    }
+    out.push(Piece { text: ")" })
+    out
+}
+
+/// "Vaswani, A." from "Ashish Vaswani"; "Chang, M.-W." from "Ming-Wei Chang".
+priv fn apa_name(full: str) -> str {
+    let name = nosk.papers.squash(full)
+    let last = last_name(name)
+    let given = if std.bytes.find_byte_opt(name, ',') is .Some(c) {
+        name[c + 1..].trim().clone()
+    } else if name.len() > last.len() {
+        name[..name.len() - last.len()].trim().clone()
+    } else {
+        ""
+    }
+    if given.len() == 0 { return last }
+    let initials: Vec<str> = []
+    for w in given.split(" ") {
+        if w.len() == 0 { continue }
+        let parts: Vec<str> = []
+        for h in w.split("-") {
+            if h.len() > 0 { parts.push("${first_scalar(h)}.") }
+        }
+        initials.push(std.text.join(parts, "-"))
+    }
+    "$last, ${std.text.join(initials, " ")}"
+}
+
+priv fn first_scalar(s: str) -> str {
+    for c: u32 in s.chars() { return std.text.from_scalar(c) }
+    ""
+}
+
+/// APA's author list: "Vaswani, A., Shazeer, N., & Parmar, N.", the first 19 and the last past 20.
+priv fn apa_authors(authors: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for a in authors { names.push(apa_name(a)) }
+    let n = names.len()
+    if n == 1 { return names[0].clone() }
+    if n > 20 {
+        let head: Vec<str> = []
+        for i in 0..19 { head.push(names[i].clone()) }
+        return "${std.text.join(head, ", ")}, … ${names[n - 1]}"
+    }
+    let head: Vec<str> = []
+    for i in 0..n - 1 { head.push(names[i].clone()) }
+    "${std.text.join(head, ", ")}, & ${names[n - 1]}"
+}
+
+priv fn with_stop(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(".") || t.ends_with("?") || t.ends_with("!") { t.clone() } else { "$t." }
+}
+
+/// The work as a reference-list entry, APA-like: "Vaswani, A., & Shazeer, N. (2017). Attention Is
+/// All You Need. Venue. https://doi.org/…"
+pub fn reference(r: Ref) -> str {
+    if r.path.len() == 0 { return "@${r.key}: no note has this citekey" }
+    let parts: Vec<str> = []
+    if r.authors.len() > 0 {
+        parts.push("${apa_authors(r.authors)} (${year_of(r)}).")
+        if r.title.len() > 0 { parts.push(with_stop(r.title)) }
+    } else {
+        if r.title.len() > 0 { parts.push(with_stop(r.title)) }
+        parts.push("(${year_of(r)}).")
+    }
+    if r.venue.len() > 0 { parts.push(with_stop(r.venue)) }
+    if r.doi.len() > 0 {
+        parts.push("https://doi.org/${r.doi}")
+    } else if r.arxiv.len() > 0 {
+        parts.push("arXiv:${r.arxiv}")
+    } else if r.url.len() > 0 {
+        parts.push(r.url.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+/// The works `body` cites, once each, sorted like a reference list (by author, then year); keys
+/// no note has (in brackets) come last, in the order cited.
+pub fn bibliography(mut v: nosk.vault.Vault, body: str) -> Vec<Ref> {
+    let found: Vec<Ref> = []
+    let missing: Vec<Ref> = []
+    let seen: Vec<str> = []
+    for c in citations(body) {
+        for item in c.items {
+            if seen.contains(item.key) { continue }
+            let r = resolve(mut v, item.key)
+            // An @word in running text that no note claims (an @handle) isn't a citation.
+            if r.path.len() == 0 && !c.bracketed { continue }
+            seen.push(item.key.clone())
+            if r.path.len() > 0 { found.push(r) } else { missing.push(r) }
+        }
+    }
+    found.sort_by { a, b => std.text.lower(reference(a)).cmp(std.text.lower(reference(b))) }
+    for r in missing { found.push(r.clone()) }
+    found
+}
+
+// ---------------------------------------------------------------- suggestions
+
+/// Literature notes for the editor's @ menu: every word of `query` must match the citekey, an
+/// author's family name or the title. Citekey matches rank first.
+pub fn suggest(mut v: nosk.vault.Vault, query: str, limit: u64) -> Vec<Ref> {
+    let words: Vec<str> = []
+    for w in std.text.lower(query).split(" ") {
+        if w.len() > 0 { words.push(w.clone()) }
+    }
+    let scored: Vec<(u64, Ref)> = []
+    for pair in v.citekeys() {
+        let text = v.text(pair.1) ?? ""
+        let r = ref_of(pair.0, pair.1, nosk.note.split_frontmatter(text).props)
+        let score = score_ref(r, words)
+        if score > 0 { scored.push((score, r)) }
+    }
+    scored.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => a.1.key.cmp(b.1.key)
+            other => other
+        }
+    }
+    let out: Vec<Ref> = []
+    for pair in scored {
+        if out.len() >= limit { break }
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+priv fn score_ref(r: Ref, words: Vec<str>) -> u64 {
+    if words.is_empty() { return 1 }
+    let key = std.text.lower(r.key)
+    let title = std.text.lower(r.title)
+    let lasts: Vec<str> = []
+    let firsts: Vec<str> = []
+    for a in r.authors {
+        let last = std.text.lower(last_name(a))
+        for part in std.text.lower(a).split(" ") {
+            if part.len() > 0 && part != last { firsts.push(part.clone()) }
+        }
+        lasts.push(last)
+    }
+    let total: u64 = 0
+    for w in words {
+        let s: u64 = 0
+        if key.starts_with(w) {
+            s = 6
+        } else if key.contains(w) {
+            s = 3
+        } else {
+            for l in lasts {
+                if l.starts_with(w) { s = 4 }
+            }
+            // A first name counts too ("kaiming"), a little less than a last name.
+            if s == 0 {
+                for f in firsts {
+                    if f.starts_with(w) { s = 3 }
+                }
+            }
+            if s == 0 && title.contains(w) { s = 2 }
+        }
+        if s == 0 { return 0 }
+        total += s
+    }
+    total + 1
+}

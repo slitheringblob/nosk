@@ -220,8 +220,10 @@ function askPassword(wrong) {
 // ------------------------------------------------------------ the viewer
 
 export class PdfView {
-    constructor({ path, sha = null, sync, links = null }) {
+    /** citekey(): the paper's citekey (from its literature note), or '' — copied quotes cite it. */
+    constructor({ path, sha = null, sync, links = null, citekey = null }) {
         this.path = path;
+        this.citekey = citekey;
         this.sha = sha;
         this.sync = sync;
         this.links = links;
@@ -716,6 +718,10 @@ export class PdfView {
 
     // ------------------------------------------------------------ highlights: reading and saving
 
+    async citekeyNow() {
+        return (await this.citekey?.().catch(() => '')) || '';
+    }
+
     linkName() {
         const base = this.path.split('/').pop();
         const lower = base.toLowerCase();
@@ -1082,7 +1088,7 @@ export class PdfView {
         });
         // Copying keeps the selection and the buttons, so it can still be highlighted after.
         const copy = this.popButton('copy', 'Copy the quote with a link to it', async () => {
-            const ok = await copyText(quoteWithLink(this.linkName(), captured));
+            const ok = await copyText(quoteWithLink(this.linkName(), captured, await this.citekeyNow()));
             toast(ok ? 'Quote copied with a link to it.' : "Couldn't copy.", { type: ok ? 'info' : 'error' });
         });
         const box = el(
@@ -1159,7 +1165,7 @@ export class PdfView {
                 ...swatches,
                 el('span', { className: 'pdf-popover__spacer' }),
                 this.popButton('copy', 'Copy the quote with a link to it', async () => {
-                    const ok = await copyText(quoteWithLink(this.linkName(), current));
+                    const ok = await copyText(quoteWithLink(this.linkName(), current, await this.citekeyNow()));
                     toast(ok ? 'Quote copied with a link to it.' : "Couldn't copy.", { type: ok ? 'info' : 'error' });
                 }),
                 this.popButton('delete', 'Delete this highlight', () => {

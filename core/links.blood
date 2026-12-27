@@ -198,6 +198,8 @@ pub fn LinkIndex.resolve_strict(idx: LinkIndex, target: str, from_path: str, mar
 pub enum LinkKind {
     Wiki
     Href
+    /// A citation (`[@key]`): the target is the citekey.
+    Cite
 }
 
 /// One link a note mentions.
@@ -207,8 +209,8 @@ pub struct Outgoing {
     pub target: str
 }
 
-/// Every link target a note mentions: [[wikilinks]], ![[embeds]] and markdown links, outside
-/// fenced code.
+/// Every link target a note mentions: [[wikilinks]], ![[embeds]], markdown links and citations,
+/// outside fenced code.
 pub fn outgoing_links(text: str) -> Vec<Outgoing> {
     let source = strip_fenced(text)
     let out: Vec<Outgoing> = []
@@ -241,6 +243,8 @@ pub fn outgoing_links(text: str) -> Vec<Outgoing> {
         }
         i += 1
     }
+    // [@citations] and @citations: links to literature notes, by citekey.
+    for key in nosk.cite.keys_in(source) { out.push(Outgoing { kind: .Cite, target: key.clone() }) }
     out
 }
 

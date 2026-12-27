@@ -99,7 +99,7 @@ export function highlightLink(linkName, { page, selection = null, color = null }
 }
 
 /** "Copy quote with link": a markdown quote that links back to the spot in the PDF. */
-export function quoteWithLink(linkName, highlight) {
+export function quoteWithLink(linkName, highlight, citekey = '') {
     const name = String(linkName)
         .split('/')
         .pop()
@@ -109,7 +109,9 @@ export function quoteWithLink(linkName, highlight) {
         { page: highlight.page, selection: highlight.selection },
         `${name}, p. ${highlight.page}`,
     );
-    return `> ${escapeQuote(cleanQuote(highlight.text))}\n>\n> ${link}\n`;
+    // With the paper's citekey, the quote also cites it, so a draft's References list it.
+    const cite = citekey ? ` [@${citekey}, p. ${highlight.page}]` : '';
+    return `> ${escapeQuote(cleanQuote(highlight.text))}\n>\n> ${link}${cite}\n`;
 }
 
 const HEADER = /^>[ \t]?\[!pdf(?:\|([^\]]*))?\][+-]?[ \t]*(.*)$/i;

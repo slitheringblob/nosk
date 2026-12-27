@@ -143,6 +143,18 @@
 .note-body a { color: var(--blue); text-decoration-color: color-mix(in srgb, var(--blue) 40%, transparent); text-underline-offset: 3px; }
 .note-body a:hover { color: var(--amber); }
 .note-body .wikilink { color: var(--violet); text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--violet) 35%, transparent); }
+/* [@key] citations and the reference list (render.js) */
+.note-body .cite__work { color: var(--blue); text-decoration: none; border-bottom: 1px dotted color-mix(in srgb, var(--blue) 55%, transparent); }
+.note-body .cite__work:hover { border-bottom-style: solid; }
+.note-body .cite__missing { color: var(--rose); border-bottom: 1px dashed currentColor; cursor: help; }
+.note-body .references { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--bdr); }
+.note-body .references__title { font-size: 15px; margin: 0 0 10px; }
+.note-body .references__list { padding-left: 0; list-style: none; display: grid; gap: 8px; }
+.note-body .references__list li { padding-left: 2em; text-indent: -2em; line-height: 1.5; font-size: 13.5px; }
+/* Specific enough to beat `:root[data-theme="light"] .rendered a`: the work reads as text. */
+.note-body .references .references__list a.references__work { color: var(--txt); text-decoration: none; }
+.note-body .references .references__list a.references__work:hover { color: var(--blue); }
+.note-body .references__list .is-missing { color: var(--rose); }
 .note-body .wikilink:hover { color: var(--amber); border-bottom-color: currentColor; }
 .note-body .wikilink.is-unresolved { color: var(--txt-3); border-bottom-style: dashed; cursor: default; }
 .note-body .wikilink--file { color: var(--cyan); }
@@ -441,6 +453,7 @@ a.crumb:hover { color: var(--amber); }
 .md-link { color: var(--violet); }
 .md-url { color: var(--txt-3); text-decoration: underline; text-decoration-color: var(--bdr-hi); }
 .md-tag { color: var(--cyan); }
+.md-cite { color: var(--blue); }
 .md-code, .md-code-block { color: var(--green); background: var(--surface-2); }
 .md-math { color: var(--orange); }
 .md-list, .md-task { color: var(--amber); }

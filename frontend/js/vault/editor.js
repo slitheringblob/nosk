@@ -123,6 +123,7 @@ export class NoteEditor {
     /**
      * onChange(text): called (debounced) as the user types.
      * suggest(query): returns [{ label, detail, insert }] for [[link suggestions.
+     * suggestCite(query): the same for @citations (insert is the citekey).
      * onSave(): Ctrl/Cmd+S.
      * onOpenLink(link): Ctrl/Cmd+click on a link; link is { wikilink } or { href }.
      * onUploadImages(files): called with File[] on paste, drag-drop, or toolbar image button;
@@ -132,6 +133,7 @@ export class NoteEditor {
         text,
         onChange,
         suggest,
+        suggestCite = null,
         onSave,
         onOpenLink = null,
         onUploadImages = null,
@@ -140,6 +142,7 @@ export class NoteEditor {
     }) {
         this.onChange = onChange;
         this.suggest = suggest;
+        this.suggestCite = suggestCite;
         this.onSave = onSave;
         this.onOpenLink = onOpenLink;
         this.onUploadImages = onUploadImages;
@@ -482,14 +485,18 @@ export class NoteEditor {
         const area = this.textarea;
         const before = area.value.slice(0, area.selectionStart);
         const open = before.match(/\[\[([^[\]\n|#]*)$/);
-        if (!open || !this.suggest || area.selectionStart !== area.selectionEnd) {
+        // "@" after a space, "[", ";" or "(" (not in a word or an email) starts a citation.
+        const cite = open ? null : before.match(/(^|[\s[;(-])@([\p{L}\p{N}_:.#$%&+?<>~/-]*)$/u);
+        const source = open ? this.suggest : cite ? this.suggestCite : null;
+        if ((!open && !cite) || !source || area.selectionStart !== area.selectionEnd) {
             this.closeSuggestions();
             return;
         }
-        const query = open[1];
+        const query = open ? open[1] : cite[2];
         const seq = (this.suggestSeq = (this.suggestSeq || 0) + 1);
-        const items = await this.suggest(query);
+        const items = await source(query);
         if (seq !== this.suggestSeq) return;
+        this.suggestMode = open ? 'link' : 'cite';
         this.suggestions = items.slice(0, 8);
         this.suggestIndex = 0;
         this.suggestStart = area.selectionStart - query.length;
@@ -552,6 +559,16 @@ export class NoteEditor {
         if (!item) return;
         const area = this.textarea;
         const end = area.selectionStart;
+        if (this.suggestMode === 'cite') {
+            this.closeSuggestions();
+            // Inside [ … ] (after "[", "[see ", "; "…) the key alone; in running text, [@key].
+            const at = this.suggestStart - 1;
+            const line = area.value.slice(area.value.lastIndexOf('\n', at - 1) + 1, at);
+            const inBrackets = line.lastIndexOf('[') > line.lastIndexOf(']');
+            if (inBrackets) this.replace(this.suggestStart, end, item.insert);
+            else this.replace(at, end, `[@${item.insert}]`);
+            return;
+        }
         const closed = area.value.slice(end, end + 2) === ']]';
         this.closeSuggestions();
         this.replace(this.suggestStart, end + (closed ? 2 : 0), `${item.insert}]]`);

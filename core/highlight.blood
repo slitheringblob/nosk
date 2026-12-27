@@ -248,7 +248,7 @@ priv fn block_id_end(s: str, i: u64) -> u64 {
 priv fn may_start(s: str, i: u64) -> bool {
     let b = s.byte(i)
     b == '`' || b == '%' || b == '[' || b == '!' || b == 'h' || b == '*' || b == '_' || b == '='
-        || b == '~' || b == '$' || b == '#' || is_space_at(s, i)
+        || b == '~' || b == '$' || b == '#' || b == '@' || is_space_at(s, i)
 }
 
 /// Try every pattern at `i`, in order; draw the first that matches and return its end (0: none).
@@ -278,6 +278,14 @@ priv fn try_at(mut out: str, s: str, i: u64, depth: u64) -> u64 {
             span_esc(mut out, "md-url", s[te + 2..ue])
             span_raw(mut out, "md-mark", ")")
             return end
+        }
+    }
+    if b == '[' || (b == '@' && depth == 0) {
+        // [@key, p. 3] and @key: citations (after links, so [@x](url) stays a link). A bare @key
+        // only at the top: inside link text the brackets around it are out of sight.
+        if nosk.cite.citation_at(s, i) is .Some(c) {
+            span_esc(mut out, "md-cite", s[i..c.end])
+            return c.end
         }
     }
     if b == 'h' {

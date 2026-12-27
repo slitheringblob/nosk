@@ -24,7 +24,7 @@ import { withSidecarMoves } from './pdf-annotations.js';
 import { PdfView } from './pdf-view.js';
 import { papersSettings, readPapersSettings, showPapers } from './papers-view.js';
 import { PaperLibrary } from './papers.js';
-import { hydrate, noteHref, noteTags, renderNote } from './render.js';
+import { hydrate, noteHref, noteTags, renderNote, useCitations } from './render.js';
 import { VaultSearch } from './search.js';
 import { VaultStore } from './store.js';
 import { VaultSync, kindOf, mimeOf } from './sync.js';
@@ -734,6 +734,11 @@ class VaultApp {
         this.search = new VaultSearch({ allFiles: () => this.sync.files() });
         this.graph?.stop();
         this.graph = new VaultGraph({ sync: this.sync, search: this.search });
+        // [@key] citations resolve against the core's copy of the vault.
+        useCitations({
+            citeAt: (src) => this.search.vault.citeAt(src),
+            refs: (body) => this.search.vault.citeRefs(body),
+        });
         this.papers?.stop();
         this.papers = new PaperLibrary({
             sync: this.sync,
@@ -1497,6 +1502,11 @@ class VaultApp {
                 article.append(el('pre', { className: 'file-source' }, el('code', {}, text)));
                 return;
             }
+            // Citations need the core's vault current (it knows every note's citekey).
+            if (text.includes('@')) {
+                await this.search.load();
+                if (seq !== this.renderSeq) return;
+            }
             const { html, data } = renderNote(text, { path, links: this.links });
             const tags = noteTags(text);
             if (tags.length) {
@@ -1553,6 +1563,7 @@ class VaultApp {
                 sha: file?.sha ?? edit?.blobSha ?? null,
                 sync: this.sync,
                 links: this.links,
+                citekey: () => this.citekeyOfPdf(path),
             });
             await this.pdf.mount({ view, article, header, actions, fragment });
             // Its bytes are here now: read it for search and its note (once per file).
@@ -1855,6 +1866,7 @@ class VaultApp {
                 return this.sync.saveLocal(path, value);
             },
             suggest: (query) => this.linkSuggestions(query, path),
+            suggestCite: (query) => this.citeSuggestions(query),
             onSave: () => this.syncNow(),
             onOpenLink: (link) => this.openLinkFromEditor(link, path),
             onUploadImages: (files) => this.uploadImagesForNote(path, files),
@@ -2133,6 +2145,25 @@ class VaultApp {
             this.editNext = path;
             this.route();
         }
+    }
+
+    /** The citekey of a PDF's literature note, or ''. */
+    async citekeyOfPdf(pdfPath) {
+        await this.search.load();
+        const note = this.search.vault.paperNotes().find((pair) => pair.pdf === pdfPath)?.note;
+        if (!note) return '';
+        const { data } = splitFrontmatter((await this.sync.text(note).catch(() => '')) || '');
+        return String(data.citekey || '').replace(/^@/, '');
+    }
+
+    /** Literature notes for the editor's @ menu, by citekey, author or title. */
+    async citeSuggestions(query) {
+        await this.search.load();
+        return this.search.vault.citeSuggest(query, 8).map((r) => ({
+            label: `@${r.key}`,
+            detail: [r.byline, r.title].filter(Boolean).join(' · '),
+            insert: r.key,
+        }));
     }
 
     linkSuggestions(query, fromPath) {

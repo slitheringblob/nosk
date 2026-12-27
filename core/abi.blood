@@ -298,6 +298,102 @@ pub fn c_paper_notes(handle: u64, mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- citations
+
+/// The citation at the start of `src`, formatted (`nosk.cite.format`). Fields out: [its length in
+/// bytes, then text, note path, tooltip, "1" if missing, per piece]; none when `src` doesn't start
+/// with one. "@word" in running text counts only when a note has that citekey.
+@export("nosk_cite_render")
+pub fn c_cite_render(handle: u64, src: [u8], mut out: [u8]) -> i64 {
+    let .Some(s) = text(src) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        if nosk.cite.citation_at(s, 0) is .Some(c) {
+            let refs: Vec<nosk.cite.Ref> = []
+            for item in c.items { refs.push(nosk.cite.resolve(mut v, item.key)) }
+            if c.bracketed || refs[0].path.len() > 0 {
+                f.u64(c.end)
+                for p in nosk.cite.format(c, refs) {
+                    f.str(p.text)
+                    f.str(p.path)
+                    f.str(p.tip)
+                    f.str(if p.missing { "1" } else { "" })
+                }
+            }
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The reference list for a note's body: fields [key, note path, reference] per work, sorted.
+@export("nosk_cite_refs")
+pub fn c_cite_refs(handle: u64, body: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = text(body) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for ref in nosk.cite.bibliography(mut v, b) {
+            f.str(ref.key)
+            f.str(ref.path)
+            f.str(nosk.cite.reference(ref))
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Literature notes for the @ menu: fields [citekey, title, "Vaswani et al. 2017", note path] each.
+@export("nosk_cite_suggest")
+pub fn c_cite_suggest(handle: u64, query: [u8], limit: u32, mut out: [u8]) -> i64 {
+    let .Some(q) = text(query) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for ref in nosk.cite.suggest(mut v, q, limit.to_u64()) {
+            f.str(ref.key)
+            f.str(ref.title)
+            f.str("${nosk.cite.short_authors(ref, true)} ${nosk.cite.year_of(ref)}")
+            f.str(ref.path)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Every literature note as BibTeX: one field, the .bib text.
+@export("nosk_bibtex_export")
+pub fn c_bibtex_export(handle: u64, mut out: [u8]) -> i64 {
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        f.str(nosk.bibtex.export(mut v))
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Literature notes for a .bib file's new entries. Fields in: [bib text, folder, today]. Fields
+/// out: [how many entries the vault had already, then path and note text per new note].
+@export("nosk_bibtex_import")
+pub fn c_bibtex_import(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(args) = read_fields(blob) else { return BAD_UTF8 }
+    if args.len() != 3 { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        let (notes, skipped) = nosk.bibtex.import(mut v, args[0], args[1], args[2])
+        f.u64(skipped)
+        for n in notes {
+            f.str(n.0)
+            f.str(n.1)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
 /// Every tag: fields [tag, count] per tag, most used first.
 @export("nosk_tags")
 pub fn c_tags(handle: u64, mut out: [u8]) -> i64 {
@@ -378,7 +474,7 @@ pub fn c_outgoing(note: [u8], mut out: [u8]) -> i64 {
     let .Some(t) = text(note) else { return BAD_UTF8 }
     let f = Fields.new()
     for link in nosk.links.outgoing_links(t) {
-        f.str(match link.kind { .Wiki => "wiki", .Href => "href" })
+        f.str(match link.kind { .Wiki => "wiki", .Href => "href", .Cite => "cite" })
         f.str(link.target)
     }
     finish(f.buf.view_of(), mut out)

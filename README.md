@@ -33,6 +33,10 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   a literature note with those as properties, a citekey, and links to the PDF and its highlights;
   on the desktop, a PDF you drop into the folder gets its note by itself. Search covers the text
   of every paper, and a hit opens the PDF at its page.
+- **Cite as you write.** Type `@` for a menu of your papers (by citekey, author or title) and get
+  `[@vaswani2017attention]`. Reading view shows "(Vaswani et al., 2017)", linked to the paper's
+  note, and ends the note with its References. Import a Zotero or Google Scholar `.bib`, export
+  `references.bib` for LaTeX or pandoc.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,
@@ -113,6 +117,29 @@ Settings → papers picks the folder for these notes (next to each PDF by defaul
 PDFs get one by themselves. **Online lookups** (off by default) fill in clean titles, authors and
 abstracts from Crossref or DataCite when a note is written; turning them on sends each paper's
 DOI to that service, and nothing else ever leaves your device.
+
+## Citations
+
+Citations use pandoc's syntax, so a draft written in nosk goes straight to pandoc or Quarto:
+
+| You write | Reading view shows |
+|---|---|
+| `[@vaswani2017attention]` | (Vaswani et al., 2017) |
+| `[see @vaswani2017attention, p. 3; @he2016deep]` | (see Vaswani et al., 2017, p. 3; He et al., 2016) |
+| `@he2016deep showed` | He et al. (2016) showed |
+
+A citekey is a literature note's `citekey` property. Each citation links to that note (whose
+backlinks then list everywhere it's cited), and a note that cites ends with a **References** list,
+APA style, with DOIs and arXiv ids as links. A key no note has is marked in red; a bare `@word` that
+isn't a citekey (an email, an @handle) is left alone. In the editor, `@` opens a menu of your
+papers: in running text it writes `[@key]`, inside brackets just the key. A quote copied from a PDF
+ends with `[@key, p. 4]` when the paper has a note.
+
+Papers → **import .bib** turns a BibTeX file (Zotero, Better BibTeX, Google Scholar, JabRef) into
+literature notes, one per entry the vault doesn't have yet (matched by citekey, DOI or arXiv id). It
+keeps the file's citekeys, decodes LaTeX (`{\"u}`, `\c{c}`, `--`), and links a PDF already in the
+vault when Zotero's `file` field names it. **export .bib** writes every literature note to
+`references.bib` at the top of the vault.
 
 ## On your desktop
 

@@ -1,0 +1,141 @@
+namespace nosk.cite_tests
+
+priv fn one(text: str) -> nosk.cite.Citation {
+    let all = nosk.cite.citations(text)
+    assert all.len() == 1
+    all[0].clone()
+}
+
+test "bracketed citations: keys, prefixes, locators, several works, no author" {
+    let c = one("As shown [@vaswani2017attention].")
+    assert c.bracketed
+    assert c.start == 9
+    assert c.items == [nosk.cite.Item { key: "vaswani2017attention" }]
+    let many = one("[see @doe99, pp. 33-35; also @smith04, chap. 1]")
+    assert many.items.len() == 2
+    assert many.items[0] == nosk.cite.Item { key: "doe99", prefix: "see", suffix: "pp. 33-35" }
+    assert many.items[1] == nosk.cite.Item { key: "smith04", prefix: "also", suffix: "chap. 1" }
+    let year = one("Smith says [-@smith04, p. 2].")
+    assert year.items[0].suppress_author
+    assert year.items[0].suffix == "p. 2"
+    // Punctuation inside a key is part of it; at its end it isn't.
+    assert one("[@doe:intro-2]").items[0].key == "doe:intro-2"
+}
+
+test "citations in running text, with an optional locator" {
+    let c = one("@vaswani2017attention showed it.")
+    assert !c.bracketed
+    assert c.items[0].key == "vaswani2017attention"
+    let loc = one("Per @doe99 [p. 33], it holds.")
+    assert loc.items[0].suffix == "p. 33"
+    assert loc.end == 18
+    assert one("Ends a sentence like @doe99.").items[0].key == "doe99"
+}
+
+test "emails, handles in URLs, links, wikilinks and code are not citations" {
+    assert nosk.cite.citations("mail me at ada@example.com").len() == 0
+    assert nosk.cite.citations("see https://medium.com/@someone/post").len() == 0
+    assert nosk.cite.citations("[@doe99](https://example.com) is a link").len() == 0
+    assert nosk.cite.citations("[[Meeting @office]] and ![[img@2x.png]]").len() == 0
+    assert nosk.cite.citations("`[@doe99]` and\n```\n@doe99\n```\n").len() == 0
+    assert nosk.cite.citations("[no key here] and [mail a@b.com]").len() == 0
+    assert nosk.cite.keys_in("[@a; @b] then @a again and `@c`") == ["a", "b"]
+}
+
+test "outgoing links include citations" {
+    let links = nosk.links.outgoing_links("See [[Plan]] and [@doe99].")
+    assert links.len() == 2
+    assert links[1] == nosk.links.Outgoing { kind: .Cite, target: "doe99" }
+}
+
+priv fn work(authors: Vec<str>) -> nosk.cite.Ref {
+    nosk.cite.Ref { key: "k", path: "Papers/K.md", authors: authors.clone(), year: "2017", title: "Attention Is All You Need", venue: "NeurIPS", doi: "10.5555/1" }
+}
+
+priv fn text_of(pieces: Vec<nosk.cite.Piece>) -> str {
+    let out = ""
+    for p in pieces { out.push(p.text) }
+    out
+}
+
+test "author-date: one, two, three authors; running text; no author; missing keys" {
+    let c = one("[see @k, p. 3]")
+    assert text_of(nosk.cite.format(c, [work(["Ashish Vaswani"])])) == "(see Vaswani, 2017, p. 3)"
+    assert text_of(nosk.cite.format(c, [work(["Ashish Vaswani", "Noam Shazeer"])])) == "(see Vaswani & Shazeer, 2017, p. 3)"
+    let three = nosk.cite.format(c, [work(["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"])])
+    assert text_of(three) == "(see Vaswani et al., 2017, p. 3)"
+    // Only the work's name links, to its note, with the full reference as a tooltip.
+    assert three[2].text == "Vaswani et al., 2017"
+    assert three[2].path == "Papers/K.md"
+    assert three[2].tip.starts_with("Vaswani, A., Shazeer, N., & Parmar, N. (2017).")
+    let bare = one("@k [ch. 2] says")
+    assert text_of(nosk.cite.format(bare, [work(["Ashish Vaswani", "Noam Shazeer"])])) == "Vaswani and Shazeer (2017, ch. 2)"
+    let suppressed = one("[-@k]")
+    assert text_of(nosk.cite.format(suppressed, [work(["Ashish Vaswani"])])) == "(2017)"
+    let anon = nosk.cite.Ref { key: "k", path: "K.md", title: "Deep Learning for Everyone Today" }
+    assert text_of(nosk.cite.format(one("[@k]"), [anon])) == "(“Deep Learning for Everyone…”, n.d.)"
+    let missing = nosk.cite.format(one("[@nope]"), [nosk.cite.Ref { key: "nope" }])
+    assert text_of(missing) == "(@nope)"
+    assert missing[1].missing
+}
+
+test "family names keep their particles; initials keep hyphens" {
+    assert nosk.cite.last_name("Ludwig van Beethoven") == "van Beethoven"
+    assert nosk.cite.last_name("Vaswani, Ashish") == "Vaswani"
+    assert nosk.cite.last_name("OpenAI") == "OpenAI"
+    let r = nosk.cite.Ref { key: "devlin", path: "D.md", authors: ["Jacob Devlin", "Ming-Wei Chang"], year: "2019", title: "BERT", arxiv: "1810.04805" }
+    assert nosk.cite.reference(r) == "Devlin, J., & Chang, M.-W. (2019). BERT. arXiv:1810.04805"
+    assert nosk.cite.reference(work(["Ashish Vaswani"])) == "Vaswani, A. (2017). Attention Is All You Need. NeurIPS. https://doi.org/10.5555/1"
+}
+
+priv fn vault() -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    v.set("Papers/Attention.md", .Note, "---\ntitle: \"Attention Is All You Need\"\nauthors:\n  - \"Ashish Vaswani\"\n  - \"Noam Shazeer\"\n  - \"Niki Parmar\"\nyear: 2017\ncitekey: vaswani2017attention\n---\n# Attention")
+    v.set("Papers/ResNet.md", .Note, "---\ntitle: Deep Residual Learning\nauthors: [Kaiming He, Xiangyu Zhang]\nyear: 2016\ncitekey: \"@he2016deep\"\n---\n")
+    v.set("Draft.md", .Note, "Transformers [@vaswani2017attention, p. 3] beat ResNets [@he2016deep; @ghost].\n")
+    v
+}
+
+test "a key resolves to the note with that citekey, and citing notes are its backlinks" {
+    let v = vault()
+    assert v.cite_target("vaswani2017attention") == .Some("Papers/Attention.md")
+    assert v.cite_target("he2016deep") == .Some("Papers/ResNet.md")
+    assert v.cite_target("ghost") == .None
+    let back = nosk.search.backlinks(mut v, "Papers/Attention.md")
+    assert back.len() == 1
+    assert back[0].0 == "Draft.md"
+    let r = nosk.cite.resolve(mut v, "he2016deep")
+    assert r.authors == ["Kaiming He", "Xiangyu Zhang"]
+    assert r.year == "2016"
+}
+
+test "changing a citekey sends citations to the new owner" {
+    let v = vault()
+    assert nosk.search.backlinks(mut v, "Papers/ResNet.md").len() == 1
+    v.set("Papers/ResNet.md", .Note, "---\ncitekey: he2016resnet\n---\n")
+    assert nosk.search.backlinks(mut v, "Papers/ResNet.md").len() == 0
+    v.set("Papers/Ghost.md", .Note, "---\ncitekey: ghost\n---\n")
+    assert nosk.search.backlinks(mut v, "Papers/Ghost.md").len() == 1
+}
+
+test "a note's reference list is sorted by author, with unknown keys last" {
+    let v = vault()
+    let refs = nosk.cite.bibliography(mut v, "[@vaswani2017attention; @ghost] and [@he2016deep], cc @everyone")
+    assert refs.len() == 3
+    assert refs[0].key == "he2016deep"
+    assert refs[1].key == "vaswani2017attention"
+    assert refs[2].key == "ghost"
+    assert refs[2].path == ""
+}
+
+test "suggestions match citekeys first, then authors and titles" {
+    let v = vault()
+    let by_key = nosk.cite.suggest(mut v, "vas", 10)
+    assert by_key.len() == 1
+    assert by_key[0].key == "vaswani2017attention"
+    assert nosk.cite.suggest(mut v, "zhang", 10)[0].key == "he2016deep"
+    assert nosk.cite.suggest(mut v, "kaim", 10)[0].key == "he2016deep"
+    assert nosk.cite.suggest(mut v, "residual", 10)[0].key == "he2016deep"
+    assert nosk.cite.suggest(mut v, "residual vaswani", 10).len() == 0
+    assert nosk.cite.suggest(mut v, "", 10).len() == 2
+}

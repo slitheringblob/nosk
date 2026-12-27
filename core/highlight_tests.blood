@@ -35,6 +35,7 @@ priv fn samples() -> Vec<str> {
         "***x*** **unclosed *odd* `tick ** <tag> & stuff",
         "emoji 📅 2026-12-01 ✅ and CJK 中文 ==混合==",
         "\t- tab indented\n\n---\n",
+        "As [see @doe99, p. 3; -@smith04] and @vaswani2017attention [ch. 2] said; mail a@b.com",
     ]
 }
 
@@ -66,4 +67,11 @@ test "a URL fragment is part of the URL, not a tag" {
 test "inline code needs a closing run of the same length" {
     assert highlight_inline("``a`b``") == "<span class=\"md-code\">``a`b``</span>"
     assert highlight_inline("`a``") == "`a``"
+}
+
+test "citations are marked; emails and links aren't" {
+    assert highlight_inline("as [@doe99, p. 3].") == "as <span class=\"md-cite\">[@doe99, p. 3]</span>."
+    assert highlight_inline("@doe99 says") == "<span class=\"md-cite\">@doe99</span> says"
+    assert highlight_inline("a@b.com") == "a@b.com"
+    assert !highlight_inline("[@x](y.md)").contains("md-cite")
 }

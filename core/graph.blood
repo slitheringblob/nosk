@@ -177,6 +177,8 @@ priv fn named_node(mut named: Map<str, u32>, mut kinds: Vec<NodeKind>, mut keys:
 /// of the vault (https:, mailto:, #heading).
 pub fn missing_label(link: nosk.links.Outgoing) -> Option<str> {
     let raw = match link.kind {
+        // A key no note has is a citation of nothing yet (or an "@handle"): not a note to draw.
+        .Cite => return .None
         .Wiki => link.target.trim()
         .Href => {
             let href = link.target

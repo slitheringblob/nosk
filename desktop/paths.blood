@@ -55,7 +55,7 @@ pub fn has_text(kind: str) -> bool {
 }
 
 priv fn is_text_ext(ext: str) -> bool {
-    let names: [str; 15] = ["txt", "json", "canvas", "base", "excalidraw", "csv", "tsv", "yml", "yaml", "css", "js", "html", "xml", "drawio", "log"]
+    let names: [str; 16] = ["txt", "json", "canvas", "base", "excalidraw", "csv", "tsv", "yml", "yaml", "css", "js", "html", "xml", "drawio", "log", "bib"]
     for n in names {
         if ext == n { return true }
     }
@@ -82,7 +82,7 @@ pub fn mime_of(path: str) -> str {
     if image != "" { return image }
     match ext {
         "pdf" => "application/pdf"
-        "md" | "markdown" | "txt" | "csv" | "tsv" | "yml" | "yaml" | "log" | "canvas" | "base" | "excalidraw" | "drawio" => "text/plain; charset=utf-8"
+        "md" | "markdown" | "txt" | "csv" | "tsv" | "yml" | "yaml" | "log" | "canvas" | "base" | "excalidraw" | "drawio" | "bib" => "text/plain; charset=utf-8"
         "html" => "text/html; charset=utf-8"
         "css" => "text/css; charset=utf-8"
         "js" | "mjs" => "text/javascript; charset=utf-8"

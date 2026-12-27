@@ -46,6 +46,8 @@ pub struct Doc {
     pub targets: Vec<str> = []
     /// The `paths_gen` that `targets` was resolved against (0: never).
     pub resolved_for: u64 = 0
+    /// Its `citekey` property: the key citations use for it ("" if none).
+    pub citekey: str = ""
 }
 
 /// `text` (the note at `path`) prepared for queries.
@@ -61,9 +63,17 @@ pub fn Doc.from_note(path: str, text: str) -> Doc {
         lower_path: std.text.lower(path),
         lower_body: std.text.lower(split.body),
         links: nosk.links.outgoing_links(split.body),
+        citekey: citekey_of(split.props),
         body: split.body,
         tags,
     }
+}
+
+/// A `citekey` property's value, without an "@" in front.
+priv fn citekey_of(props: nosk.note.Props) -> str {
+    let .Some(.Text(raw)) = props.get("citekey") else { return "" }
+    let key = raw.trim()
+    if key.starts_with("@") { key[1..].clone() } else { key.clone() }
 }
 
 /// The text of a paper (its PDF's pages, each ending in a form feed) prepared for search. It has
@@ -96,9 +106,12 @@ pub struct Vault {
     /// The text of papers (PDFs the host has read), sorted by path. Kept apart from `files`, so it
     /// survives `load`; search skips a paper whose PDF is no longer among `files`.
     priv papers_list: Vec<Doc> = []
+    /// Citekey to literature note; the first note (by path) wins a key two notes claim.
+    priv cite_index: Map<str, str>
+    priv cite_dirty: bool = true
 }
 
-pub fn Vault.new() -> Vault { Vault { links_idx: nosk.links.LinkIndex.new([]) } }
+pub fn Vault.new() -> Vault { Vault { links_idx: nosk.links.LinkIndex.new([]), cite_index: Map.new() } }
 
 pub fn Vault.len(v: Vault) -> u64 { v.files.len() }
 
@@ -141,6 +154,13 @@ priv fn Vault.paths_changed(mut v: Vault) {
 priv fn Vault.put_doc(mut v: Vault, path: str, move doc: Option<Doc>) {
     if v.docs_dirty { return }
     let (found, at) = v.search_docs(path)
+    let old_key = if found { v.docs_list[at].citekey.clone() } else { "" }
+    let new_key = if doc is .Some(d) { d.citekey.clone() } else { "" }
+    if old_key != new_key {
+        // Citations to either key may now go elsewhere.
+        v.cite_dirty = true
+        v.paths_gen += 1
+    }
     match move doc {
         .Some(d) => {
             if found {
@@ -221,6 +241,7 @@ pub fn Vault.clear(mut v: Vault) {
     v.files.clear()
     v.docs_list.clear()
     v.docs_dirty = false
+    v.cite_dirty = true
     v.paths_changed()
 }
 
@@ -262,7 +283,32 @@ pub fn Vault.ready(mut v: Vault) {
         }
         v.docs_list = docs
         v.docs_dirty = false
+        v.cite_dirty = true
     }
+    if v.cite_dirty {
+        let index: Map<str, str> = Map.new()
+        for d in v.docs_list {
+            if d.citekey.len() > 0 && !(index.lookup(d.citekey) is .Some(_)) { index.insert(d.citekey.clone(), d.path.clone()) }
+        }
+        v.cite_index = index
+        v.cite_dirty = false
+    }
+}
+
+/// The literature note whose `citekey` is `key`.
+pub fn Vault.cite_target(mut v: Vault, key: str) -> Option<str> {
+    v.ready()
+    v.cite_index.lookup(key)
+}
+
+/// Every citekey and its note, by path.
+pub fn Vault.citekeys(mut v: Vault) -> Vec<(str, str)> {
+    v.ready()
+    let out: Vec<(str, str)> = []
+    for d in v.docs_list {
+        if d.citekey.len() > 0 && (v.cite_index.lookup(d.citekey) ?? "") == d.path { out.push((d.citekey.clone(), d.path.clone())) }
+    }
+    out
 }
 
 /// `ready`, and every doc's `targets` resolved against the current paths. Only notes that
@@ -273,19 +319,20 @@ pub fn Vault.ready_links(mut v: Vault) {
     let docs = std.mem.take(mut v.docs_list)
     for d in mut docs {
         if d.resolved_for == generation { continue }
-        d.targets = resolve_doc(v.links_idx, d)
+        d.targets = resolve_doc(v.links_idx, v.cite_index, d)
         d.resolved_for = generation
     }
     v.docs_list = docs
 }
 
-/// Where each of `d`'s links goes ("" for none).
-priv fn resolve_doc(idx: nosk.links.LinkIndex, d: Doc) -> Vec<str> {
+/// Where each of `d`'s links goes ("" for none). A citation goes to the note with its citekey.
+priv fn resolve_doc(idx: nosk.links.LinkIndex, cites: Map<str, str>, d: Doc) -> Vec<str> {
     let targets = Vec.with_capacity<str>(d.links.len())
     for link in d.links {
         let hit = match link.kind {
             .Wiki => idx.resolve_wikilink(link.target, d.path)
             .Href => idx.resolve_href(link.target, d.path)
+            .Cite => cites.lookup(link.target)
         }
         targets.push(hit ?? "")
     }

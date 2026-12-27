@@ -364,17 +364,52 @@ export class PaperLibrary extends Emitter {
         return this.records.get(path)?.paper?.title || null;
     }
 
-    /** Every PDF, with what was read from it and its note: [{ path, size, record, note }]. */
+    /**
+     * The library: every PDF, with what was read from it and its note, then every literature note
+     * without a PDF (a reference imported from BibTeX): [{ path, size, record, note, ref }].
+     */
     async entries() {
         await this.search.load();
         const notes = new Map(this.search.vault.paperNotes().map((pair) => [pair.pdf, pair.note]));
-        return (await this.pdfs()).map((file) => ({
+        const rows = (await this.pdfs()).map((file) => ({
             path: file.path,
             size: file.size || 0,
             record: this.records.get(file.path) || null,
             reading: this.reading.has(file.path) || this.queue.some((item) => item.path === file.path),
             note: notes.get(file.path) || null,
+            ref: false,
         }));
+        const withPdf = new Set(notes.values());
+        for (const r of this.search.vault.citeSuggest('', 100000)) {
+            if (!withPdf.has(r.path))
+                rows.push({ path: r.path, size: 0, record: null, reading: false, note: r.path, ref: true });
+        }
+        return rows;
+    }
+
+    /** Literature notes for a .bib file's new entries: { written: [path], skipped }. */
+    async importBibtex(text) {
+        await this.search.load();
+        const settings = await this.settings();
+        const folder = (settings.papersFolder || 'Papers').replace(/^\/+|\/+$/g, '');
+        const added = formatDate(this.today(), 'YYYY-MM-DD');
+        const { notes, skipped } = this.search.vault.importBibtex(text, { folder, added });
+        const written = [];
+        for (const note of notes) {
+            const path = this.freePath(note.path);
+            await this.sync.saveLocal(path, note.text);
+            written.push(path);
+        }
+        this.emit('update');
+        return { written, skipped };
+    }
+
+    /** Every literature note as BibTeX, saved in the vault at `path`: { path, entries }. */
+    async exportBibtex(path = 'references.bib') {
+        await this.search.load();
+        const text = this.search.vault.bibtex();
+        await this.sync.saveLocal(path, text);
+        return { path, entries: (text.match(/^@/gm) || []).length };
     }
 
     /** Read every PDF nosk hasn't read yet (in the browser this downloads them). */

@@ -79,7 +79,38 @@ export function noteTags(text) {
 // ---------------------------------------------------------------- marked extensions
 
 // marked renders synchronously, so the note being rendered is passed to the renderers here.
-let context = { path: '', links: null };
+let context = { path: '', links: null, cited: false };
+
+/**
+ * Where citations are looked up: { citeAt(src), refs(body) } over the core vault (the app sets
+ * it), or null to leave [@key] as text.
+ */
+let citations = null;
+export function useCitations(source) {
+    citations = source;
+}
+
+/** The UTF-16 length of the first `bytes` UTF-8 bytes of `text`. */
+function lengthOfBytes(text, bytes) {
+    const encoded = new TextEncoder().encode(text);
+    return new TextDecoder().decode(encoded.subarray(0, bytes)).length;
+}
+
+// Where a citation may start: "[" with an "@" before its "]", or an "@word" not inside a word,
+// path or URL (the core decides; this only finds candidates).
+const CITE_BRACKET = /\[(?!\[)[^\]\n]*@/;
+const CITE_BARE = /(^|[^\p{L}\p{N}_@/:.\\`[-])@[\p{L}\p{N}_]/u;
+
+/** A reference entry: the work links to its note, a trailing DOI/arXiv/URL links out. */
+function referenceHTML(ref) {
+    if (!ref.path) return `<li class="is-missing">${escapeHTML(ref.text)}</li>`;
+    const m = ref.text.match(/^(.*?)(?:\s+(https?:\/\/\S+|arXiv:\S+))?$/);
+    const main = `<a class="references__work" href="${escapeHTML(noteHref(ref.path))}">${escapeHTML(m?.[1] ?? ref.text)}</a>`;
+    const tail = m?.[2];
+    if (!tail) return `<li id="ref-${escapeHTML(ref.key)}">${main}</li>`;
+    const url = tail.startsWith('arXiv:') ? `https://arxiv.org/abs/${tail.slice(6)}` : tail;
+    return `<li id="ref-${escapeHTML(ref.key)}">${main} <a href="${escapeHTML(url)}">${escapeHTML(tail)}</a></li>`;
+}
 
 function safeDecode(value) {
     try {
@@ -156,6 +187,39 @@ function wikilinkHTML({ embed, raw }) {
 }
 
 const extensions = [
+    {
+        // [@key], [see @a, p. 3; @b], [-@key], @key: pandoc citations, formatted by the core.
+        name: 'citation',
+        level: 'inline',
+        start: (src) => {
+            if (!citations) return undefined;
+            const bracket = src.search(CITE_BRACKET);
+            const bare = src.match(CITE_BARE);
+            const at = bare ? bare.index + bare[1].length : -1;
+            const first = [bracket, at].filter((i) => i >= 0);
+            return first.length ? Math.min(...first) : undefined;
+        },
+        tokenizer: (src) => {
+            if (!citations || (src[0] !== '[' && src[0] !== '@')) return undefined;
+            if (src[0] === '[' && !/^\[[^\]\n]*@/.test(src)) return undefined;
+            // A citation is at most a few hundred bytes; the core needn't see the rest.
+            const head = src.slice(0, 800);
+            const hit = citations.citeAt(head);
+            if (!hit) return undefined;
+            return { type: 'citation', raw: head.slice(0, lengthOfBytes(head, hit.length)), pieces: hit.pieces };
+        },
+        renderer: (token) => {
+            context.cited = true;
+            const parts = token.pieces.map((p) => {
+                if (p.path)
+                    return `<a class="cite__work" href="${escapeHTML(noteHref(p.path))}" title="${escapeHTML(p.tip)}">${escapeHTML(p.text)}</a>`;
+                if (p.missing)
+                    return `<span class="cite__missing" title="${escapeHTML(p.tip)}">${escapeHTML(p.text)}</span>`;
+                return escapeHTML(p.text);
+            });
+            return `<span class="cite">${parts.join('')}</span>`;
+        },
+    },
     {
         name: 'comment',
         level: 'block',
@@ -322,16 +386,25 @@ function sanitize(html) {
     return container.innerHTML;
 }
 
-/** Render a note's markdown. Returns { html, data, body }; html is safe to assign to innerHTML. */
-export function renderNote(text, { path = '', links = null } = {}) {
+/**
+ * Render a note's markdown. Returns { html, data, body }; html is safe to assign to innerHTML.
+ * A note that cites works ends with their reference list, unless `references` is false.
+ */
+export function renderNote(text, { path = '', links = null, references = true } = {}) {
     const { data, body } = splitFrontmatter(text);
     const marked = markedInstance();
     let html;
-    context = { path, links };
+    context = { path, links, cited: false };
     try {
-        html = marked ? sanitize(marked.parse(body)) : null;
+        html = marked ? marked.parse(body) : null;
+        if (html !== null && references && context.cited && citations) {
+            const refs = citations.refs(body);
+            if (refs.length)
+                html += `<section class="references"><h2 class="references__title">References</h2><ol class="references__list">${refs.map(referenceHTML).join('')}</ol></section>`;
+        }
+        if (html !== null) html = sanitize(html);
     } finally {
-        context = { path: '', links: null };
+        context = { path: '', links: null, cited: false };
     }
     return { html: html ?? `<pre>${escapeHTML(body)}</pre>`, data, body };
 }
@@ -569,7 +642,7 @@ export async function hydrate(root, { path, links, sync, depth = 0, excalidrawRu
                 const section = sectionOf(body, box.dataset.fragment);
                 const content = document.createElement('div');
                 content.className = 'note-embed__body rendered';
-                content.innerHTML = renderNote(section, { path: target, links }).html;
+                content.innerHTML = renderNote(section, { path: target, links, references: false }).html;
                 box.append(content);
                 await hydrate(content, { path: target, links, sync, depth: depth + 1, excalidrawRuntime });
             })().catch(() => {}),
