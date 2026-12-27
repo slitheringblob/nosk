@@ -1,4 +1,3 @@
-import * as markedLib from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { LinkIndex } from '../../js/vault/links.js';
 import { hydrate, noteTags, parseFrontmatter, renderNote, sectionOf, splitFrontmatter } from '../../js/vault/render.js';
@@ -9,10 +8,6 @@ const render = (text, path = 'Home.md') => {
     root.innerHTML = renderNote(text, { path, links }).html;
     return root;
 };
-
-beforeAll(() => {
-    window.marked = markedLib;
-});
 
 describe('frontmatter', () => {
     it('parses scalars and both list styles', () => {

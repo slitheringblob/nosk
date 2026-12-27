@@ -1,12 +1,9 @@
-import * as markedLib from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { folderHref, parseRepo, parseRoute } from '../../js/vault/app.js';
 import { VaultSearch } from '../../js/vault/search.js';
 import { VaultTree, buildTree } from '../../js/vault/tree.js';
 
-beforeAll(() => {
-    window.marked = markedLib;
-});
+beforeAll(() => {});
 
 const files = [
     { path: 'Home.md', kind: 'note', text: 'Welcome. See [[Plan]].' },

@@ -23,7 +23,6 @@ const SHELL = [
     'lib/lz-string.min.js',
     'js/theme-boot.js',
     'js/markdown.js',
-    'js/sanitize.js',
     'js/sidebar-layout.js',
     'js/theme.js',
     'js/ui.js',

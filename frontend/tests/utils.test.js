@@ -1,6 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
 import { debounce, el, Emitter, escapeHTML, generateUUID, stripHTML, textToHTML } from '../js/utils.js';
-import { sanitizeInline, sanitizeRich } from '../js/sanitize.js';
 
 describe('utils', () => {
     test('generateUUID produces v4 ids', () => {
@@ -54,25 +53,5 @@ describe('utils', () => {
         off();
         emitter.emit('e', 2);
         expect(good).toHaveBeenCalledTimes(1);
-    });
-});
-
-describe('sanitize', () => {
-    test('inline allowlist strips scripts and unsafe links', () => {
-        const dirty = '<b>ok</b><img src=x onerror=alert(1)><a href="javascript:alert(1)">x</a><script>bad()</script>';
-        const clean = sanitizeInline(dirty);
-        expect(clean).toContain('<b>ok</b>');
-        expect(clean).not.toMatch(/img|script|javascript|onerror/);
-    });
-
-    test('links open safely in a new tab', () => {
-        expect(sanitizeInline('<a href="https://example.com">e</a>')).toBe(
-            '<a href="https://example.com" target="_blank" rel="noopener noreferrer">e</a>',
-        );
-    });
-
-    test('rich sanitizer keeps markdown structure', () => {
-        const clean = sanitizeRich('<h2>T</h2><ul><li>a</li></ul><iframe src="x"></iframe>');
-        expect(clean).toBe('<h2>T</h2><ul><li>a</li></ul>');
     });
 });

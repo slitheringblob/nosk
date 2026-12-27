@@ -1,4 +1,3 @@
-import * as markedLib from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { parseRoute } from '../../js/vault/app.js';
 import { LinkIndex } from '../../js/vault/links.js';
@@ -12,10 +11,6 @@ const render = async (text, path = 'Home.md') => {
     await hydrate(root, { path, links, sync: null });
     return root;
 };
-
-beforeAll(() => {
-    window.marked = markedLib;
-});
 
 describe('links into a PDF', () => {
     it('carry the page (and PDF++ selection) to the viewer', async () => {

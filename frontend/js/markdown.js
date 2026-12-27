@@ -1,14 +1,3 @@
-import { escapeHTML } from './utils.js';
-import { sanitizeRich } from './sanitize.js';
-
-/** Render Markdown to sanitized HTML. Falls back to escaped text if marked isn't loaded. */
-export function renderMarkdown(source) {
-    const marked = typeof window !== 'undefined' ? window.marked : undefined;
-    if (!marked) return `<pre>${escapeHTML(source)}</pre>`;
-    const html = marked.parse(String(source ?? ''), { gfm: true, breaks: true });
-    return sanitizeRich(html);
-}
-
 export function highlightCode(element, language) {
     const hljs = typeof window !== 'undefined' ? window.hljs : undefined;
     if (!hljs) return;

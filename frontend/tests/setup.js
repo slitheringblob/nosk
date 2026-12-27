@@ -1,7 +1,4 @@
 import 'fake-indexeddb/auto';
-import createDOMPurify from 'dompurify';
-
-window.DOMPurify = createDOMPurify(window);
 // jsdom lacks these; components only use them for layout niceties.
 window.requestAnimationFrame = (callback) => setTimeout(callback, 0);
 globalThis.requestAnimationFrame = window.requestAnimationFrame;

@@ -1,23 +1,40 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-nosk currently keeps planning docs at the repo root; place backend code under `backend/` (FastAPI) and frontend experiments under `frontend/` (vanilla JS). Domain logic belongs inside `backend/app/{api,models,schemas,services,utils}` with migrations/config in `backend/alembic`. Pytest suites must mirror modules under `backend/tests`, while UI components sit in `frontend/js/components`, helpers in `frontend/js/utils`, and static assets in `frontend/assets`. Keep shared environment examples in `backend/.env.example` and never commit live secrets.
+nosk is a static web app plus a Linux desktop app, both reading and writing an Obsidian vault;
+there is no server. Decisions live in the Blood core (`core/*.blood`, compiled to
+`frontend/nosk.wasm`); the web app is vanilla JS in `frontend/js/vault/` with shared helpers in
+`frontend/js/` and vendored libraries in `frontend/lib/`; the desktop app is Blood in `desktop/`.
+`CLAUDE.md` describes the architecture and `core/README.md` what each core module does. The old
+FastAPI build and its block editor were removed; they're in git history (and on `main` until
+this branch merges).
 
 ## Build, Test, and Development Commands
-- `cd backend && source venv/bin/activate && uvicorn app.main:app --reload`: boot the API with hot reload.
-- `cd backend && source venv/bin/activate && pytest`: execute backend unit and integration tests.
-- `cd backend && source venv/bin/activate && alembic upgrade head`: apply the latest database migrations.
-- `cd frontend && python -m http.server 3000`: preview the static prototype without a bundler.
-- `sqlite3 nosk.db` or `psql -U noskuser -d nosk`: inspect local data while debugging.
+- `cd frontend && python -m http.server 3000`: serve the web app.
+- `cd frontend && npm test`: vitest + jsdom.
+- `cd core && blood test && blood check && blood lint`: the core's tests and finish gate.
+- `cd frontend && npm run core`: rebuild `nosk.wasm` (needs `wasm-ld` or `$BLOOD_WASM_LD`); commit it.
+- `cd desktop && blood test . && blood lint . && blood build . --release -o build/nosk`: the desktop app.
+- `desktop/package.sh`: `.deb` and tarball in `desktop/dist/`.
 
 ## Coding Style & Naming Conventions
-Follow PEP 8 with a 100-character limit, double quotes, 4-space indents, and exhaustive type hints; run `black backend/app --line-length 100` before committing. JavaScript stays ES6+, uses camelCase for variables/functions, PascalCase for classes, kebab-case filenames, and explicit `.js` extensions; format with `npx prettier --write frontend/**/*.js`. Name components after their block type, collocate services and Pydantic models with their feature, and avoid single-letter identifiers outside tight loops.
+JavaScript stays ES6+ modules, camelCase for variables/functions, PascalCase for classes,
+kebab-case filenames, explicit `.js` extensions; format with `npm run format` (prettier). Blood
+follows the toolchain: `blood lint` must report nothing. Avoid single-letter identifiers outside
+tight loops.
 
 ## Testing Guidelines
-Backend tests live in `backend/tests/<module>/test_<feature>.py` and rely on fixtures in `tests/conftest.py`. Frontend behavior resides in `frontend/tests/components/*.test.js`, using Jest-style `describe`/`test` blocks with descriptive names. Target ≥80% backend coverage, ≥60% frontend, and 100% on auth/sync paths; run `pytest` plus any necessary browser checks before every push and capture coverage deltas for risky work.
+Core modules get `*_tests.blood` beside them; JS behavior is tested in `frontend/tests/` (vault
+code in `frontend/tests/vault/`), using `describe`/`it` blocks with descriptive names. Port a JS
+module to the core by keeping its interface so the existing vitest suite checks the Blood code.
+Unit tests never touch the network.
 
 ## Commit & Pull Request Guidelines
-Create topic branches such as `feature/<slug>`, `fix/<issue>`, or `docs/<scope>`. Use Conventional Commits (e.g., `feat(components): add markdown toggle`) with concise, imperative subjects and optional bullet bodies. PRs must explain motivation, list verification commands, link issues, and include screenshots or API samples whenever UI or response payloads change. Confirm formatting, tests, and documentation updates before requesting review.
+Create topic branches such as `feature/<slug>`, `fix/<issue>`, or `docs/<scope>`. Use concise,
+imperative subjects with optional bullet bodies. PRs explain motivation, list verification
+commands and include screenshots when the UI changes.
 
 ## Security & Configuration Tips
-Store secrets exclusively in environment variables and keep `.env` files out of Git. Sanitize user-supplied HTML/Markdown, validate payload schemas, and rely on SQLAlchemy parameterization to prevent injection. Enable HTTPS, tuned CORS, and JWT expirations in `config.py` ahead of deployments, and throttle websocket sync events to guard against replay floods.
+The GitHub token stays in the browser's IndexedDB and is only sent to `api.github.com`; never
+commit tokens or `.env` files. Rendered markdown is rebuilt from an allowlist in the core; never
+insert vault text as HTML anywhere else. Keep the CSP strict (no inline or eval scripts).

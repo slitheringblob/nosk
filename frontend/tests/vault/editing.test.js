@@ -21,7 +21,13 @@ describe('daily notes', () => {
     });
 
     it('trusts the files over Obsidian settings when they disagree', () => {
-        const paths = ['Worklog/Nov-25/11Nov25.md', 'Worklog/Nov-25/12Nov25.md', 'Worklog/Jan-24/9Jan24.md', 'Worklog/Jan-24/Jan Retro.md', 'Other.md'];
+        const paths = [
+            'Worklog/Nov-25/11Nov25.md',
+            'Worklog/Nov-25/12Nov25.md',
+            'Worklog/Jan-24/9Jan24.md',
+            'Worklog/Jan-24/Jan Retro.md',
+            'Other.md',
+        ];
         const daily = detectDaily(paths, { folder: 'Worklog', format: 'DD-MM-YYYY' });
         expect(daily).toEqual({ folder: 'Worklog', format: 'MMM-YY/DMMMYY', template: null });
         expect(dailyPath(nov21, daily)).toBe('Worklog/Nov-26/21Nov26.md');
@@ -127,7 +133,9 @@ describe('note operations', () => {
         expect(rewriteLinks(text, 'Notes.md', { before, after, from: 'A/Plan.md', to: 'A/Roadmap.md' })).toBe(
             'See [[Roadmap#Goals|the plan]] and ![[Roadmap]] but not [[B/Plan]] or [[Other]].',
         );
-        expect(rewriteLinks('nothing here', 'Notes.md', { before, after, from: 'A/Plan.md', to: 'A/Roadmap.md' })).toBeNull();
+        expect(
+            rewriteLinks('nothing here', 'Notes.md', { before, after, from: 'A/Plan.md', to: 'A/Roadmap.md' }),
+        ).toBeNull();
     });
 
     it('keeps every kind of link working when a folder moves', () => {
@@ -148,9 +156,9 @@ describe('note operations', () => {
         );
         // A moved note linking out of the folder by relative path.
         const spec = '[home](../Index.md) [plan](Plan.md) ![](img/chart.png)';
-        expect(rewriteLinks(spec, 'Projects/Spec.md', { before, after, moves, newPath: 'Archive/Projects/Spec.md' })).toBe(
-            '[home](../../Index.md) [plan](Plan.md) ![](img/chart.png)',
-        );
+        expect(
+            rewriteLinks(spec, 'Projects/Spec.md', { before, after, moves, newPath: 'Archive/Projects/Spec.md' }),
+        ).toBe('[home](../../Index.md) [plan](Plan.md) ![](img/chart.png)');
     });
 
     it('writes markdown links Obsidian-style', () => {

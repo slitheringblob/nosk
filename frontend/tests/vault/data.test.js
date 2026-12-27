@@ -1,5 +1,3 @@
-import * as markedLib from 'marked';
-import DOMPurify from 'dompurify';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { chartFile, chartSvg, csvTable } from '../../js/vault/core.js';
 import { chartBlock, hydrateData, showCsv } from '../../js/vault/data-view.js';
@@ -7,11 +5,6 @@ import { LinkIndex } from '../../js/vault/links.js';
 import { renderNote } from '../../js/vault/render.js';
 
 const RESULTS = 'epoch,train_loss,val_loss\n1,0.9,1.1\n2,0.6,0.8\n3,0.4,0.7\n';
-
-beforeAll(() => {
-    window.marked = markedLib;
-    window.DOMPurify = DOMPurify(window);
-});
 
 describe('csv in the core', () => {
     it('reads a table with its number columns', () => {

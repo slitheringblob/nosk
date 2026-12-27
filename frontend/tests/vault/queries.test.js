@@ -1,4 +1,3 @@
-import * as markedLib from 'marked';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CoreVault } from '../../js/vault/core.js';
 import { LinkIndex } from '../../js/vault/links.js';
@@ -23,9 +22,7 @@ const render = (text) => {
     return root;
 };
 
-beforeAll(() => {
-    window.marked = markedLib;
-});
+beforeAll(() => {});
 afterEach(() => useCoreVault(null));
 
 const use = () => useCoreVault(() => vault);

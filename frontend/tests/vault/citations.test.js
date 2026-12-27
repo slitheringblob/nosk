@@ -1,4 +1,3 @@
-import * as markedLib from 'marked';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CoreVault } from '../../js/vault/core.js';
 import { NoteEditor } from '../../js/vault/editor.js';
@@ -51,10 +50,6 @@ const render = (text) => {
     root.innerHTML = renderNote(text, { path: 'Draft.md', links }).html;
     return root;
 };
-
-beforeAll(() => {
-    window.marked = markedLib;
-});
 
 afterEach(() => useCoreVault(null));
 

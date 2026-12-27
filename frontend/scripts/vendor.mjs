@@ -9,8 +9,6 @@ const modules = join(root, 'node_modules');
 const lib = join(root, 'lib');
 
 const files = [
-    ['marked/marked.min.js', 'marked.min.js'],
-    ['dompurify/dist/purify.min.js', 'purify.min.js'],
     ['@highlightjs/cdn-assets/highlight.min.js', 'highlight.min.js'],
     ['@highlightjs/cdn-assets/styles/github.min.css', 'highlight-github.min.css'],
     ['@highlightjs/cdn-assets/styles/github-dark.min.css', 'highlight-github-dark.min.css'],

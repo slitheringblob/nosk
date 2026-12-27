@@ -10,8 +10,8 @@
 | Write primitive | done | `GitHub.commit` via `createCommitOnBranch`. Real test commit `95c125d` added `nosk/Sample note from nosk.md`; a commit against a stale head was refused (409) and wrote nothing |
 | 2. Editing | done | Markdown source editor (not blocks, see below), tickable tasks, new / rename / move files and folders (drag in the tree or Move to…; rewrites wikilinks and markdown links) / delete, pending edits pushed after 15 s idle, on hide or Ctrl+S |
 | 3. Merging | done | Line-based diff3 on pull and on a refused push; overlapping edits keep ours and save theirs as a conflict copy. Verified on the real vault with simulated Obsidian commits |
-| 4. Journal, templates, history | journal done | Daily notes follow the vault's format (detected); templates and history not started |
-| 5. Polish | not started | Attachment upload, QR token transfer, remove the backend |
+| 4. Journal, templates, history | done | Daily notes follow the vault's format (detected); templates folder with variables and merged properties; per-note history from git (and snapshots on desktop) |
+| 5. Polish | done (2026-12-27) | Attachment upload (paste, drop, pick); QR code to connect a phone (Settings → another device); the FastAPI backend and the block-editor app removed (in git history) |
 
 **Revision (milestone 2):** editing is markdown source, not the block editor. Editing the file
 itself can't mangle syntax nosk doesn't understand, needs no markdown⇄blocks round trip, and is

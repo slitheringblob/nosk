@@ -33,7 +33,13 @@ describe('history sources', () => {
         const versions = await github.fileHistory('main', 'Notes/Plan.md');
         expect(String(fetch.mock.calls[0][0])).toContain('/repos/me/notes/commits?sha=main&path=Notes%2FPlan.md');
         expect(versions).toEqual([
-            { id: 'a'.repeat(40), date: new Date('2026-12-27T10:00:00Z'), author: 'Lee', message: 'Edit Plan', path: 'Notes/Plan.md' },
+            {
+                id: 'a'.repeat(40),
+                date: new Date('2026-12-27T10:00:00Z'),
+                author: 'Lee',
+                message: 'Edit Plan',
+                path: 'Notes/Plan.md',
+            },
         ]);
         expect(await github.textAt('HEAD', 'x.md')).toBeNull();
     });
@@ -62,7 +68,12 @@ describe('the history view', () => {
             ],
             versionText: async (v) => (v.id === 'a' ? 'one\n' : 'one\ntwo\n'),
         };
-        await showHistory({ path: 'Plan.md', sync, current: 'one\ntwo\nthree\n', onRestore: async (t) => restored.push(t) });
+        await showHistory({
+            path: 'Plan.md',
+            sync,
+            current: 'one\ntwo\nthree\n',
+            onRestore: async (t) => restored.push(t),
+        });
         await flush();
         await flush();
         const versions = document.querySelectorAll('.history__version');

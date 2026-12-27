@@ -19,11 +19,16 @@ function fakeRepo(initial) {
         },
         async listFiles() {
             return Promise.all(
-                Object.entries(repo.files).map(async ([path, text]) => ({ path, sha: await gitBlobSha(text), size: text.length })),
+                Object.entries(repo.files).map(async ([path, text]) => ({
+                    path,
+                    sha: await gitBlobSha(text),
+                    size: text.length,
+                })),
             );
         },
         async blob(sha) {
-            for (const text of Object.values(repo.files)) if ((await gitBlobSha(text)) === sha) return new TextEncoder().encode(text).buffer;
+            for (const text of Object.values(repo.files))
+                if ((await gitBlobSha(text)) === sha) return new TextEncoder().encode(text).buffer;
             throw new GitHubError('missing', 404);
         },
         async commit({ expectedHead, message, additions, deletions }) {
@@ -31,7 +36,8 @@ function fakeRepo(initial) {
             if (repo.readonly) throw new GitHubError('Resource not accessible by personal access token', 403);
             if (expectedHead !== repo.head) throw new GitHubError('Expected branch to point to ...', 409);
             for (const { path, text, base64 } of additions)
-                repo.files[path] = text ?? new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+                repo.files[path] =
+                    text ?? new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
             for (const path of deletions) delete repo.files[path];
             repo.head = `c${(repo.n += 1)}`;
             repo.commits.push({ message, additions: additions.map((a) => a.path), deletions });
@@ -97,7 +103,10 @@ describe('local edits', () => {
     it('renames a note and rewrites links in other notes', async () => {
         await sync.renameLocal('Note.md', 'Folder/Renamed.md', [{ path: 'Other.md', text: 'see [[Renamed]]\n' }]);
         await sync.push();
-        expect(repo.files).toEqual({ 'Folder/Renamed.md': 'line 1\nline 2\nline 3\n', 'Other.md': 'see [[Renamed]]\n' });
+        expect(repo.files).toEqual({
+            'Folder/Renamed.md': 'line 1\nline 2\nline 3\n',
+            'Other.md': 'see [[Renamed]]\n',
+        });
         expect(repo.commits).toHaveLength(1);
         expect(repo.commits[0].message).toContain('move Note.md → Folder/Renamed.md');
     });
