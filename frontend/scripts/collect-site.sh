@@ -6,6 +6,7 @@ set -eu
 DEST=${1:?usage: collect-site.sh DEST}
 FRONTEND=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$DEST/js"
+DEST=$(cd "$DEST" && pwd) # the deploy passes a relative path; the copies below run from FRONTEND
 cd "$FRONTEND"
 cp -r index.html sw.js manifest.webmanifest nosk.wasm assets css lib "$DEST/"
 cp js/theme-boot.js js/markdown.js js/sidebar-layout.js js/theme.js js/ui.js js/utils.js "$DEST/js/"
