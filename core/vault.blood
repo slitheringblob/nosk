@@ -66,6 +66,22 @@ pub fn Doc.from_note(path: str, text: str) -> Doc {
     }
 }
 
+/// The text of a paper (its PDF's pages, each ending in a form feed) prepared for search. It has
+/// no tags or links: the graph and backlinks never see it.
+pub fn Doc.from_paper(path: str, text: str) -> Doc {
+    let name = nosk.links.display_name(path)
+    Doc {
+        path: path.clone(),
+        lower_name: std.text.lower(name),
+        name,
+        lower_path: std.text.lower(path),
+        lower_body: std.text.lower(text),
+        body: text.clone(),
+        tags: [],
+        links: [],
+    }
+}
+
 pub struct Vault {
     /// Sorted by path, like the host's store.
     priv files: Vec<File> = []
@@ -77,6 +93,9 @@ pub struct Vault {
     priv docs_list: Vec<Doc> = []
     /// Every doc needs building (after `load`); otherwise `set` and `remove` keep them current.
     priv docs_dirty: bool = true
+    /// The text of papers (PDFs the host has read), sorted by path. Kept apart from `files`, so it
+    /// survives `load`; search skips a paper whose PDF is no longer among `files`.
+    priv papers_list: Vec<Doc> = []
 }
 
 pub fn Vault.new() -> Vault { Vault { links_idx: nosk.links.LinkIndex.new([]) } }
@@ -148,6 +167,45 @@ pub fn Vault.set(mut v: Vault, move path: str, kind: Kind, move text: str) {
         v.paths_changed()
     }
 }
+
+/// Whether the vault has a file at `path`.
+pub fn Vault.has(v: Vault, path: str) -> bool { v.search(path).0 }
+
+/// Index of the paper for `path`, or where it would go.
+priv fn Vault.search_papers(v: Vault, path: str) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = v.papers_list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match v.papers_list[mid].path.cmp(path) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+/// Add or replace the text of the paper at `path` (pages joined by form feeds).
+pub fn Vault.set_paper(mut v: Vault, path: str, text: str) {
+    let doc = Doc.from_paper(path, text)
+    let (found, at) = v.search_papers(path)
+    if found {
+        v.papers_list[at] = doc
+    } else {
+        let _ = v.papers_list.insert(at, doc) ?? ()
+    }
+}
+
+/// Forget a paper's text; false if there was none.
+pub fn Vault.remove_paper(mut v: Vault, path: str) -> bool {
+    let (found, at) = v.search_papers(path)
+    if found { let _ = v.papers_list.remove(at) ?? Doc.from_paper("", "") }
+    found
+}
+
+/// Every paper's text, prepared for search, sorted by path.
+pub fn Vault.papers(v: Vault) -> view Vec<Doc> { v.papers_list }
 
 /// Forget a file; false if there was none.
 pub fn Vault.remove(mut v: Vault, path: str) -> bool {

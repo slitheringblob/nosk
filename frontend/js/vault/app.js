@@ -22,6 +22,8 @@ import { LocalApi, LocalError, LocalSync, isLocalApp } from './local.js';
 import { Palette } from './palette.js';
 import { withSidecarMoves } from './pdf-annotations.js';
 import { PdfView } from './pdf-view.js';
+import { papersSettings, readPapersSettings, showPapers } from './papers-view.js';
+import { PaperLibrary } from './papers.js';
 import { hydrate, noteHref, noteTags, renderNote } from './render.js';
 import { VaultSearch } from './search.js';
 import { VaultStore } from './store.js';
@@ -229,6 +231,7 @@ export function parseRoute(hash) {
     if (route === '/today') return { name: 'today' };
     if (route === '/capture') return { name: 'capture' };
     if (route === '/graph') return { name: 'graph' };
+    if (route === '/papers') return { name: 'papers' };
     return { name: 'home' };
 }
 
@@ -731,6 +734,14 @@ class VaultApp {
         this.search = new VaultSearch({ allFiles: () => this.sync.files() });
         this.graph?.stop();
         this.graph = new VaultGraph({ sync: this.sync, search: this.search });
+        this.papers?.stop();
+        this.papers = new PaperLibrary({
+            sync: this.sync,
+            search: this.search,
+            local: Boolean(this.connection.local),
+            settings: () => readPapersSettings(this.store),
+            freePath: (path) => this.freePath(path),
+        });
         this.sync.beforeSync = () => {
             this.editor?.flush();
             this.excalidraw?.flush();
@@ -748,6 +759,7 @@ class VaultApp {
         this.sync.on('conflict', ({ conflicts }) => this.onConflict(conflicts));
         await this.route();
         this.sync.start().catch((error) => this.onSyncError(error));
+        this.papers.start().catch((error) => console.warn('nosk: papers', error));
     }
 
     /** Sync now (pull, then push edits); errors are shown, not thrown. */
@@ -813,6 +825,9 @@ class VaultApp {
             } else if (event.altKey && (key === 'g' || event.code === 'KeyG')) {
                 event.preventDefault();
                 location.hash = '#/graph';
+            } else if (event.altKey && (key === 'p' || event.code === 'KeyP')) {
+                event.preventDefault();
+                location.hash = '#/papers';
             } else if (event.altKey && (key === 'l' || event.code === 'KeyL')) {
                 event.preventDefault();
                 this.graph?.toggleLocal();
@@ -1053,6 +1068,7 @@ class VaultApp {
         else if (route.name === 'folder') await this.showFolder(route.path);
         else if (route.name === 'tag') await this.showTag(route.tag);
         else if (route.name === 'graph') await this.showGraph();
+        else if (route.name === 'papers') await this.showPapers();
         else await this.showHome();
         if (keepScroll) window.scrollTo(0, scroll);
     }
@@ -1219,6 +1235,49 @@ class VaultApp {
         const { view } = this.beginView('graph');
         this.setCrumbs('', { extra: 'graph' });
         await this.graph.showGlobal(view, { current: readRecent()[0] ?? null });
+    }
+
+    async showPapers() {
+        this.current = null;
+        this.tree.setActive(null);
+        const { view } = this.beginView('Papers');
+        this.setCrumbs('', { extra: 'papers' });
+        await showPapers(view, { library: this.papers, sync: this.sync, local: Boolean(this.connection.local) });
+    }
+
+    /** Switcher commands for the Papers view. */
+    paperCommands(query) {
+        const q = String(query || '')
+            .trim()
+            .toLowerCase();
+        if (q.length < 2 || !['papers', 'library'].some((word) => word.startsWith(q))) return [];
+        return [
+            { icon: '⌘', label: 'papers', kind: 'command', hint: 'Alt+P', run: () => (location.hash = '#/papers') },
+        ];
+    }
+
+    /** "open note" / "make note" for the PDF on screen. */
+    paperNoteButton(path) {
+        const button = el(
+            'button',
+            { type: 'button', className: 'btn btn-ghost btn-sm', title: 'The literature note for this paper' },
+            'note',
+        );
+        let note = null;
+        this.papers.noteFor(path).then((found) => {
+            note = found;
+            button.textContent = found ? 'open note' : 'make note';
+        });
+        button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+                location.hash = noteHref(note || (await this.papers.createNote(path)));
+            } catch (error) {
+                toast(`Couldn't write the note: ${error.message}`, { type: 'error' });
+                button.disabled = false;
+            }
+        });
+        return button;
     }
 
     async showTag(tag) {
@@ -1486,6 +1545,7 @@ class VaultApp {
 
         const actions = this.fileActions(path, kind, editing, Boolean(edit));
         if ((file || edit?.blobSha) && kind === 'pdf') {
+            if (this.papers) actions.prepend(this.paperNoteButton(path));
             this.pdf = new PdfView({
                 path,
                 sha: file?.sha ?? edit?.blobSha ?? null,
@@ -1493,6 +1553,8 @@ class VaultApp {
                 links: this.links,
             });
             await this.pdf.mount({ view, article, header, actions, fragment });
+            // Its bytes are here now: read it for search and its note (once per file).
+            this.papers?.ensureRead(path).catch(() => {});
             return;
         }
         header.append(actions);
@@ -2465,6 +2527,7 @@ class VaultApp {
                           .filter(Boolean);
                 return [
                     ...(this.graph?.commands(query) ?? []),
+                    ...this.paperCommands(query),
                     ...files.map((file) => ({
                         icon: file.kind === 'note' ? '·' : '◇',
                         label: displayName(file.path),
@@ -2487,11 +2550,12 @@ class VaultApp {
             debounceMs: 120,
             source: async (query) =>
                 (await this.search.fullText(query)).map((result) => ({
-                    icon: '·',
-                    label: result.name,
-                    snippet: result.snippet,
+                    // A hit inside a paper opens the PDF at its page.
+                    icon: result.page ? '▤' : '·',
+                    label: (result.page && this.papers?.titleOf(result.path)) || result.name,
+                    snippet: result.page ? `p. ${result.page} · ${result.snippet}` : result.snippet,
                     run: () => {
-                        location.hash = noteHref(result.path);
+                        location.hash = noteHref(result.path, result.page ? `page=${result.page}` : undefined);
                     },
                 })),
         });
@@ -2666,7 +2730,10 @@ class VaultApp {
                     return;
                 close();
                 this.sync.stop();
+                this.papers?.stop();
                 await this.store.clear();
+                // What was read from the vault's PDFs is vault content too.
+                await this.papers?.cache.clear().catch(() => {});
                 this.connection = null;
                 location.hash = '';
                 this.showSetup();
@@ -2719,6 +2786,7 @@ class VaultApp {
                 ),
                 preview,
                 el('div', { className: 'modal__actions modal__actions--start' }, saveDaily),
+                ...(await papersSettings({ store: this.store, local })),
                 el('div', { className: 'section-label eyebrow' }, 'open notes in'),
                 el('div', { className: 'segmented' }, ...openInButtons),
                 el('div', { className: 'section-label eyebrow' }, 'theme'),

@@ -185,10 +185,30 @@ export class CoreVault {
         return core.fields('nosk_files', [this.handle], [query], [limit]);
     }
 
+    /** Notes and papers containing every term: [{ path, name, snippet, page }] (page 0 for a note). */
     fullText(query, limit) {
         const f = core.fields('nosk_full_text', [this.handle], [query], [limit]);
         const out = [];
-        for (let i = 0; i < f.length; i += 3) out.push({ path: f[i], name: f[i + 1], snippet: f[i + 2] });
+        for (let i = 0; i < f.length; i += 4)
+            out.push({ path: f[i], name: f[i + 1], snippet: f[i + 2], page: Number(f[i + 3]) });
+        return out;
+    }
+
+    /** Keep a paper's text for search: one string per page. */
+    setPaper(path, pages) {
+        return core.number('nosk_paper_set', [this.handle], [String(path), pages.join('\f')]);
+    }
+
+    /** Drop a paper's text. */
+    removePaper(path) {
+        return core.number('nosk_paper_remove', [this.handle], [String(path)]) === 1;
+    }
+
+    /** Notes whose `pdf` property links to a PDF in the vault: [{ note, pdf }]. */
+    paperNotes() {
+        const f = core.fields('nosk_paper_notes', [this.handle], []);
+        const out = [];
+        for (let i = 0; i < f.length; i += 2) out.push({ note: f[i], pdf: f[i + 1] });
         return out;
     }
 
@@ -403,3 +423,45 @@ export const applyTemplate = (text, { date, title, format = 'YYYY-MM-DD' }) =>
             core.withOut((p, c) => core.x.nosk_apply_template(tp, tl, ...dateArgs(date), ip, il, fp, fl, p, c)),
         ),
     );
+
+/**
+ * What a paper is, from what pdf.js read: its metadata (`title`, `author`, `date`, any may be
+ * empty), the first page's `lines` ([{ size, text }], size in points, top to bottom) and the text
+ * of its first pages. Returns { title, year, doi, arxiv, summary, authors }.
+ */
+export function readPaper({
+    title = '',
+    author = '',
+    date = '',
+    lines = [],
+    text = '',
+    thisYear = new Date().getFullYear(),
+}) {
+    const rows = lines
+        .map((l) => `${Math.round((l.size || 0) * 10)}\t${String(l.text).replace(/[\t\n]/g, ' ')}`)
+        .join('\n');
+    const blob = writeFields([title, author, date, rows, text, String(thisYear)]);
+    const f = core.fields('nosk_paper_read', [], [blob]);
+    return { title: f[0], year: Number(f[1]), doi: f[2], arxiv: f[3], summary: f[4], authors: f.slice(5) };
+}
+
+/**
+ * A paper's literature note: { citekey, name, text }. `name` is a file name from the title (no
+ * folder or ".md"), or "" when the title gives none; `taken` lists citekeys already in use.
+ */
+export function paperNote(paper, { pdf, highlights, added = '', taken = [] }) {
+    const blob = writeFields([
+        paper.title || '',
+        String(paper.year || 0),
+        paper.doi || '',
+        paper.arxiv || '',
+        paper.summary || '',
+        pdf,
+        highlights,
+        added,
+        taken.join('\n'),
+        ...(paper.authors || []),
+    ]);
+    const [citekey, name, text] = core.fields('nosk_paper_note', [], [blob]);
+    return { citekey, name, text };
+}

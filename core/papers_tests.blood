@@ -1,0 +1,206 @@
+namespace nosk.papers_tests
+
+test "finds DOIs in running text, without the punctuation around them" {
+    assert nosk.papers.find_doi("DOI: 10.1145/3442188.3445922. Published") == "10.1145/3442188.3445922"
+    assert nosk.papers.find_doi("see https://doi.org/10.1038/nature14539)") == "10.1038/nature14539"
+    assert nosk.papers.find_doi("(doi:10.1016/S0140-6736(20)30183-5).") == "10.1016/S0140-6736(20)30183-5"
+    assert nosk.papers.find_doi("version 10.12 of the tool") == ""
+    assert nosk.papers.find_doi("no identifiers here") == ""
+}
+
+test "finds arXiv identifiers, new and old style, without the version" {
+    assert nosk.papers.find_arxiv("arXiv:1706.03762v7 [cs.CL] 2 Aug 2023") == "1706.03762"
+    assert nosk.papers.find_arxiv("Preprint at https://arxiv.org/abs/2005.14165.") == "2005.14165"
+    assert nosk.papers.find_arxiv("arXiv:hep-th/9901001v2") == "hep-th/9901001"
+    assert nosk.papers.find_arxiv("We use arXiv data") == ""
+}
+
+test "an arXiv DOI gives the arXiv id, and the id gives the year" {
+    let p = nosk.papers.read("", "", "", [], "https://doi.org/10.48550/arXiv.1706.03762", 2026)
+    assert p.arxiv == "1706.03762"
+    assert p.year == 2017
+    let old = nosk.papers.read("", "", "", [], "arXiv:hep-th/9901001", 2026)
+    assert old.year == 1999
+}
+
+test "the PDF's title is used only when it is a real title" {
+    let lines: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 90, text: "Journal of Things, Vol. 3" },
+        nosk.papers.Line { size: 172, text: "Attention Is All" },
+        nosk.papers.Line { size: 172, text: "You Need" },
+        nosk.papers.Line { size: 110, text: "Ashish Vaswani, Noam Shazeer" },
+    ]
+    assert nosk.papers.pick_title("Attention Is All You Need", lines) == "Attention Is All You Need"
+    assert nosk.papers.pick_title("Microsoft Word - draft7.docx", lines) == "Attention Is All You Need"
+    assert nosk.papers.pick_title("paper.pdf", lines) == "Attention Is All You Need"
+    assert nosk.papers.pick_title("", []) == ""
+    // A hyphen at a line break joins the word.
+    let split: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 160, text: "Deep Trans-" },
+        nosk.papers.Line { size: 160, text: "formers" },
+    ]
+    assert nosk.papers.pick_title("", split) == "Deep Transformers"
+    // arXiv stamps and links aren't titles.
+    let stamped: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 200, text: "arXiv:1706.03762v7 [cs.CL]" },
+        nosk.papers.Line { size: 150, text: "Real Title Here" },
+    ]
+    assert nosk.papers.pick_title("", stamped) == "Real Title Here"
+}
+
+test "authors come apart in the usual separators" {
+    assert nosk.papers.split_authors("Ashish Vaswani, Noam Shazeer and Niki Parmar") == ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar"]
+    assert nosk.papers.split_authors("Vaswani, Ashish; Shazeer, Noam") == ["Ashish Vaswani", "Noam Shazeer"]
+    assert nosk.papers.split_authors("A. Smith & B. Jones") == ["A. Smith", "B. Jones"]
+    assert nosk.papers.split_authors("") == []
+    assert nosk.papers.split_authors("someone@example.com") == []
+}
+
+test "the year comes from the arXiv id, then a copyright line, then the PDF date" {
+    assert nosk.papers.find_year("D:20170612", "1706.03762", "", 2026) == 2017
+    assert nosk.papers.find_year("D:20240101", "", "Some text. © 2019 ACM. More.", 2026) == 2019
+    assert nosk.papers.find_year("D:20210301120000Z", "", "nothing here", 2026) == 2021
+    // Years in the future, or long numbers, don't count.
+    assert nosk.papers.find_year("", "", "Copyright 2091 or 120194", 2026) == 0
+}
+
+test "the abstract runs to the introduction, as one paragraph" {
+    let text = "Attention Is All You Need\nAshish Vaswani\nAbstract\nThe dominant sequence trans-\nduction models are based on\nrecurrent networks.\n1 Introduction\nRecurrent neural networks..."
+    assert nosk.papers.find_summary(text) == "The dominant sequence transduction models are based on recurrent networks."
+    let dash = "Title\nAbstract — We study things.\nKeywords: a, b"
+    assert nosk.papers.find_summary(dash) == "We study things."
+    // "abstract" inside a sentence isn't the heading.
+    assert nosk.papers.find_summary("An abstract idea with no heading") == ""
+}
+
+test "citekeys follow Better BibTeX and stay unique" {
+    let p = nosk.papers.Paper { title: "Attention Is All You Need", authors: ["Ashish Vaswani"], year: 2017 }
+    assert nosk.papers.citekey(p, []) == "vaswani2017attention"
+    assert nosk.papers.citekey(p, ["vaswani2017attention"]) == "vaswani2017attentiona"
+    let accents = nosk.papers.Paper { title: "On the Über Model", authors: ["Jürgen Müller"], year: 2001 }
+    assert nosk.papers.citekey(accents, []) == "muller2001uber"
+    assert nosk.papers.citekey(nosk.papers.Paper {}, []) == "paper"
+}
+
+test "note names drop what a path can't hold" {
+    assert nosk.papers.note_name("BERT: Pre-training of Deep Bidirectional Transformers") == "BERT Pre-training of Deep Bidirectional Transformers"
+    assert nosk.papers.note_name("What is #1? A/B tests [revisited].") == "What is 1 A B tests revisited"
+    let long = nosk.papers.note_name("A very long title that goes on and on about many things in great detail until it is far too long for a file")
+    assert long.len() <= 100
+    assert !long.ends_with(" ")
+}
+
+test "the literature note has properties, a byline and the abstract" {
+    let p = nosk.papers.Paper {
+        title: "Attention Is All You Need",
+        authors: ["Ashish Vaswani", "Noam \"N\" Shazeer"],
+        year: 2017,
+        arxiv: "1706.03762",
+        summary: "We propose the Transformer.",
+    }
+    let links = nosk.papers.NoteLinks { pdf: "Papers/attention.pdf", highlights: "Papers/attention.pdf.annotations", added: "2026-12-27" }
+    let text = nosk.papers.note(p, "vaswani2017attention", links)
+    assert text.starts_with("---\ntitle: \"Attention Is All You Need\"\nauthors:\n  - \"Ashish Vaswani\"\n  - \"Noam 'N' Shazeer\"\nyear: 2017\n")
+    assert text.contains("citekey: vaswani2017attention\npdf: \"[[Papers/attention.pdf]]\"\nstatus: unread\nadded: 2026-12-27\ntags:\n  - paper\n---\n")
+    assert text.contains("# Attention Is All You Need\n\nAshish Vaswani, Noam \"N\" Shazeer · 2017 · [arXiv](https://arxiv.org/abs/1706.03762)\n")
+    assert text.contains("Highlights: [[Papers/attention.pdf.annotations]]")
+    assert text.contains("## Abstract\n\n> We propose the Transformer.\n")
+    // Its frontmatter reads back.
+    let split = nosk.note.split_frontmatter(text)
+    assert split.props.get("year") == .Some(.Text("2017"))
+    assert split.props.get("authors") == .Some(.List(["Ashish Vaswani", "Noam 'N' Shazeer"]))
+    assert nosk.note.note_tags(text) == ["paper"]
+}
+
+test "paper notes are found by their pdf property" {
+    let v = nosk.vault.Vault.new()
+    v.set("Papers/attention.pdf", .Other, "")
+    v.set("Papers/Attention Is All You Need.md", .Note, "---\npdf: \"[[Papers/attention.pdf]]\"\n---\n# A")
+    v.set("Other.md", .Note, "---\npdf: \"[[missing.pdf]]\"\n---\n")
+    v.set("Plain.md", .Note, "no frontmatter")
+    let pairs = nosk.papers.paper_notes(mut v)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "Papers/Attention Is All You Need.md"
+    assert pairs[0].1 == "Papers/attention.pdf"
+}
+
+test "search finds words inside papers, with the page they're on" {
+    let v = nosk.vault.Vault.new()
+    v.set("Papers/attention.pdf", .Other, "")
+    v.set("Notes.md", .Note, "---\ntags: [ml]\n---\nA note about recurrence.")
+    v.set_paper("Papers/attention.pdf", "Attention Is All You Need\x0cWe dispense with recurrence entirely.\x0cResults.")
+    let hits = nosk.search.full_text(mut v, "recurrence", 10)
+    assert hits.len() == 2
+    let paper = if hits[0].path == "Papers/attention.pdf" { hits[0] } else { hits[1] }
+    assert paper.page == 2
+    assert paper.snippet.contains("<mark>recurrence</mark>")
+    let note = if hits[0].path == "Notes.md" { hits[0] } else { hits[1] }
+    assert note.page == 0
+    // #tag queries are about notes.
+    assert nosk.search.full_text(mut v, "#ml recurrence", 10).len() == 1
+    // A paper whose PDF is gone isn't found, even before its text is dropped.
+    assert v.remove("Papers/attention.pdf")
+    assert nosk.search.full_text(mut v, "dispense", 10).len() == 0
+    // Reloading the vault keeps paper text.
+    v.load([nosk.vault.File { path: "Papers/attention.pdf", kind: .Other }])
+    assert nosk.search.full_text(mut v, "dispense", 10).len() == 1
+    assert v.remove_paper("Papers/attention.pdf")
+    assert nosk.search.full_text(mut v, "dispense", 10).len() == 0
+}
+
+test "text in any script comes through whole" {
+    assert nosk.papers.squash("  Jürgen \t Müller\n — 東京  ") == "Jürgen Müller — 東京"
+    assert nosk.papers.split_authors("Jürgen Müller; Zoë Ångström") == ["Jürgen Müller", "Zoë Ångström"]
+    let lines: Vec<nosk.papers.Line> = [nosk.papers.Line { size: 150, text: "Über Modelle für Sprache" }]
+    assert nosk.papers.pick_title("", lines) == "Über Modelle für Sprache"
+    assert nosk.papers.note_name("Über: Modelle für Sprache") == "Über Modelle für Sprache"
+    let p = nosk.papers.read("Ein Titel über Sprache", "Zoë Ångström", "D:2020", [], "Zusammenfassung\nAbstract\nWir zeigen Ähnlichkeit.\nKeywords: x", 2026)
+    assert p.summary == "Wir zeigen Ähnlichkeit."
+    assert p.year == 2020
+}
+
+test "with no author field, the names under the title are read" {
+    // NeurIPS: a row of names, a row of affiliations, a row of emails, in wide-gap columns.
+    let neurips: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 170, text: "Attention Is All You Need" },
+        nosk.papers.Line { size: 100, text: "Ashish Vaswani∗  Noam Shazeer∗  Niki Parmar∗  Jakob Uszkoreit∗" },
+        nosk.papers.Line { size: 100, text: "Google Brain  Google Brain  Google Research  Google Research" },
+        nosk.papers.Line { size: 100, text: "avaswani@google.com  noam@google.com  nikip@google.com  usz@google.com" },
+        nosk.papers.Line { size: 100, text: "Llion Jones∗  Aidan N. Gomez∗ †  Łukasz Kaiser∗" },
+        nosk.papers.Line { size: 100, text: "University of Toronto" },
+        nosk.papers.Line { size: 120, text: "Abstract" },
+        nosk.papers.Line { size: 100, text: "Not A Name Either" },
+    ]
+    let p = nosk.papers.read("", "", "", neurips, "", 2026)
+    assert p.authors == ["Ashish Vaswani", "Noam Shazeer", "Niki Parmar", "Jakob Uszkoreit", "Llion Jones", "Aidan N. Gomez", "Łukasz Kaiser"]
+    // A plain list with affiliation numbers, and a particle.
+    let listed: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 160, text: "Deep Residual Learning" },
+        nosk.papers.Line { size: 110, text: "Kaiming He1, Xiangyu Zhang1,2, and Ludwig van Beethoven2" },
+        nosk.papers.Line { size: 90, text: "1Microsoft Research  2Stanford University" },
+    ]
+    assert nosk.papers.authors_from_lines(listed) == ["Kaiming He", "Xiangyu Zhang", "Ludwig van Beethoven"]
+    // A subtitle, a date or a report line is not a name.
+    let none: Vec<nosk.papers.Line> = [
+        nosk.papers.Line { size: 160, text: "A Survey of Things" },
+        nosk.papers.Line { size: 110, text: "Technical Report" },
+        nosk.papers.Line { size: 110, text: "July 2019" },
+        nosk.papers.Line { size: 110, text: "Proceedings of the Conference" },
+    ]
+    assert nosk.papers.authors_from_lines(none).len() == 0
+    // The author field wins when there is one.
+    let named = nosk.papers.read("", "Somebody Else", "", neurips, "", 2026)
+    assert named.authors == ["Somebody Else"]
+}
+
+test "with no author, the citekey starts with the title word" {
+    let p = nosk.papers.Paper { title: "BERT: Pre-training of Deep Bidirectional Transformers", authors: [], year: 2018, doi: "", arxiv: "", summary: "" }
+    assert nosk.papers.citekey(p, []) == "bert2018"
+    let ds = nosk.papers.Paper { title: "DeepSeek-V3 Technical Report", authors: [], year: 2024, doi: "", arxiv: "", summary: "" }
+    assert nosk.papers.citekey(ds, []) == "deepseekv3-2024"
+    let gpt = nosk.papers.Paper { title: "GPT-4 Technical Report", authors: ["OpenAI Team"], year: 2023, doi: "", arxiv: "", summary: "" }
+    assert nosk.papers.citekey(gpt, []) == "team2023gpt4"
+    // A word that is only digits isn't a title word.
+    let num = nosk.papers.Paper { title: "2024 Survey of Things", authors: ["Ann Lee"], year: 2024, doi: "", arxiv: "", summary: "" }
+    assert nosk.papers.citekey(num, []) == "lee2024survey"
+}

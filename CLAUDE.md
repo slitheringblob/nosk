@@ -84,6 +84,14 @@ cd frontend && npm run vendor                                             # refr
 - **Rendering** (`render.js`): marked + extensions for Obsidian syntax, sanitized with DOMPurify,
   then `hydrate()` adds images, embeds, callouts, math, highlighting. Link resolution follows
   Obsidian (`links.js`).
+- **Papers** (`papers.js`, `papers-view.js`, core `papers.blood`): `PaperLibrary` reads each PDF
+  with pdf.js (text per page, page-1 lines with font sizes) and caches the result in IndexedDB
+  (`nosk-papers`, keyed by blob sha, else path + version; bump `READER` to read everything
+  again). The core decides what paper it is (`readPaper`) and writes literature notes
+  (`paperNote`); a note belongs to the PDF its `pdf` property links (`paperNotes`). Page text
+  goes into the core vault (`setPaper`, pages joined by `\f`), so full-text hits carry a page.
+  Desktop reads every PDF and notes new ones on `changed`; the browser reads on open or on
+  request. Crossref/DataCite lookups are opt-in (`papersLookup`) and the only outside calls.
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

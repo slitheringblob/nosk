@@ -1,0 +1,622 @@
+namespace nosk.papers
+
+// Papers: what nosk works out about a PDF from its text and metadata (the host extracts both with
+// pdf.js), and the literature note it writes for it. Everything here is a pure function of its
+// inputs, so the host can cache results by file.
+
+/// What nosk knows about one paper.
+@derive(Eq, Show)
+pub struct Paper {
+    pub title: str = ""
+    pub authors: Vec<str> = []
+    pub year: u64 = 0
+    pub doi: str = ""
+    pub arxiv: str = ""
+    /// The abstract, as one paragraph.
+    pub summary: str = ""
+}
+
+/// One line of the first page: its text and font size (in tenths of a point), top to bottom.
+@derive(Eq, Show)
+pub struct Line {
+    pub size: u64
+    pub text: str
+}
+
+// ---------------------------------------------------------------- reading a paper
+
+/// Everything about a paper, from its PDF metadata (`meta_*`, possibly empty), the lines of its
+/// first page, and the text of its first pages. `this_year` bounds the years it believes.
+pub fn read(meta_title: str, meta_author: str, meta_date: str, lines: Vec<Line>, text: str, this_year: u64) -> Paper {
+    let doi = find_doi(text)
+    let arxiv_in_doi = if std.text.lower(doi).starts_with("10.48550/arxiv.") { doi[15..].clone() } else { "" }
+    let arxiv = if arxiv_in_doi.len() > 0 { arxiv_in_doi } else { find_arxiv(text) }
+    let title = pick_title(meta_title, lines)
+    let from_field = split_authors(meta_author)
+    let authors = if from_field.len() > 0 { from_field } else { authors_from_lines(lines) }
+    Paper {
+        year: find_year(meta_date, arxiv, text, this_year),
+        summary: find_summary(text),
+        title,
+        authors,
+        doi,
+        arxiv,
+    }
+}
+
+/// The first DOI in `text` ("10.1145/3442188.3445922"), without trailing punctuation; "" if none.
+pub fn find_doi(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 7 < n {
+        let starts = text.byte(i) == '1' && text.byte(i + 1) == '0' && text.byte(i + 2) == '.'
+        if starts && (i == 0 || !std.text.is_ascii_alnum(text.byte(i - 1))) {
+            let j = i + 3
+            while j < n && std.text.is_ascii_digit(text.byte(j)) { j += 1 }
+            let digits = j - (i + 3)
+            if digits >= 4 && digits <= 9 && j + 1 < n && text.byte(j) == '/' {
+                let k = j + 1
+                while k < n && !ends_doi(text.byte(k)) { k += 1 }
+                let end = trim_doi_end(text, j + 1, k)
+                if end > j + 1 { return text[i..end].clone() }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn ends_doi(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == '"' || b == '<' || b == '>' || b == '\'' || b < 0x20
+}
+
+/// Where a DOI that runs from `start` to `end` really ends: trailing ".,;:" and unbalanced
+/// closing brackets are punctuation around it.
+priv fn trim_doi_end(text: str, start: u64, end: u64) -> u64 {
+    let e = end
+    loop {
+        if e <= start { return e }
+        let b = text.byte(e - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == ']' || b == '}' {
+            e -= 1
+        } else if b == ')' {
+            let opens = std.text.count(text[start..e - 1], "(")
+            let closes = std.text.count(text[start..e - 1], ")")
+            if opens > closes { return e }
+            e -= 1
+        } else {
+            return e
+        }
+    }
+}
+
+/// The first arXiv identifier in `text`, without its version: "1706.03762" (2007 on) or
+/// "hep-th/9901001" (before); "" if none.
+pub fn find_arxiv(text: str) -> str {
+    let lower = std.text.lower(text[..text.floor_char_boundary(std.num.min(text.len(), 200000))])
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(lower, "arxiv", from) catch { NotFound => return "" }
+        from = at + 5
+        let j = at + 5
+        for prefix in [".org/abs/", ".org/pdf/", ":", " "] {
+            if lower[j..].starts_with(prefix) { j += prefix.len() }
+        }
+        while j < lower.len() && (lower.byte(j) == ' ' || lower.byte(j) == ':') { j += 1 }
+        let id = new_style_id(lower, j)
+        if id.len() > 0 { return id }
+        let old = old_style_id(lower, j)
+        if old.len() > 0 { return old }
+    }
+}
+
+/// "YYMM.NNNN(N)" at `at`.
+priv fn new_style_id(s: str, at: u64) -> str {
+    if at + 9 > s.len() { return "" }
+    for k in 0..4 {
+        if !std.text.is_ascii_digit(s.byte(at + k)) { return "" }
+    }
+    if s.byte(at + 4) != '.' { return "" }
+    let j = at + 5
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+    let digits = j - at - 5
+    if digits == 4 || digits == 5 { s[at..j].clone() } else { "" }
+}
+
+/// "archive/YYMMNNN" (with "archive" letters, '-' or '.') at `at`.
+priv fn old_style_id(s: str, at: u64) -> str {
+    let j = at
+    while j < s.len() && (std.text.is_ascii_lower(s.byte(j)) || s.byte(j) == '-' || s.byte(j) == '.') { j += 1 }
+    if j == at || j + 8 > s.len() || s.byte(j) != '/' { return "" }
+    for k in 1..8 {
+        if !std.text.is_ascii_digit(s.byte(j + k)) { return "" }
+    }
+    s[at..j + 8].clone()
+}
+
+/// The paper's title: the PDF's own title when it is a real one, otherwise the biggest text near
+/// the top of the first page (consecutive lines in that size, joined).
+pub fn pick_title(meta_title: str, lines: Vec<Line>) -> str {
+    let meta = squash(meta_title)
+    if looks_like_title(meta) { return meta }
+    let block = title_block(lines)
+    if block.1 == 0 { return "" }
+    let out = ""
+    let i = block.0
+    while i < block.1 && out.len() < 300 {
+        let part = squash(lines[i].text)
+        if out.ends_with("-") && part.len() > 0 && std.text.is_ascii_lower(part.byte(0)) {
+            out = out[..out.len() - 1].clone()
+        } else if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push(part)
+        i += 1
+    }
+    out
+}
+
+/// Where the title is on page 1, as lines [first, end): the biggest text in the first 40 lines
+/// (a title doesn't come later), and the lines right after it within 5% of its size. (0, 0)
+/// when no line could be a title.
+priv fn title_block(lines: Vec<Line>) -> (u64, u64) {
+    let biggest: u64 = 0
+    let first: u64 = std.u64.MAX
+    let scan = std.num.min(lines.len(), 40)
+    for i in 0..scan {
+        let line = lines[i]
+        if !worth_a_title(line.text) { continue }
+        if line.size > biggest {
+            biggest = line.size
+            first = i
+        }
+    }
+    if first == std.u64.MAX { return (0, 0) }
+    let end = first
+    while end < scan && end < first + 6 && lines[end].size * 100 >= biggest * 95 { end += 1 }
+    (first, end)
+}
+
+/// Authors from the lines under the title on page 1, for PDFs whose author field is empty (most
+/// arXiv PDFs). Names are split at commas, "and" and wide gaps (two spaces); a line counts only
+/// if every piece of it is a name, so affiliation and email lines are passed over. Stops at the
+/// abstract.
+pub fn authors_from_lines(lines: Vec<Line>) -> Vec<str> {
+    let out: Vec<str> = []
+    let block = title_block(lines)
+    if block.1 == 0 { return out }
+    let title_size = lines[block.0].size
+    let end = std.num.min(lines.len(), block.1 + 12)
+    for i in block.1..end {
+        let line = lines[i]
+        let lower = std.text.lower(squash(line.text))
+        if lower.starts_with("abstract") || line.size * 100 >= title_size * 95 { break }
+        for name in names_in(line.text) { add_author(mut out, name) }
+        if out.len() >= 30 { break }
+    }
+    out
+}
+
+/// The names on one line, or none if any piece of it isn't a name.
+priv fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let wide = std.text.replace(std.text.replace(std.text.replace(text, " and ", "  "), " & ", "  "), ",", "  ")
+    for part in wide.split("  ") {
+        let name = strip_marks(squash(part))
+        if name.len() == 0 { continue }
+        if !is_name(name) { return [] }
+        out.push(name)
+    }
+    out
+}
+
+/// A name without its footnote marks: "Vaswani∗", "Parmar1" and "†Shazeer" lose them.
+priv fn strip_marks(name: str) -> str {
+    let words: Vec<str> = []
+    for word in name.split(" ") {
+        let kept = ""
+        for c: u32 in word.chars() {
+            let s = std.text.from_scalar(c)
+            if !MARKS.contains(s) { kept.push(s) }
+        }
+        // Digits stuck to the end of a word are affiliation marks.
+        let end = kept.len()
+        while end > 0 && std.text.is_ascii_digit(kept.byte(end - 1)) { end -= 1 }
+        if end > 0 { words.push(kept[..end].clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+const MARKS: str = "*∗†‡§¶⋆✝♯♮⁎⊛"
+
+/// "Ashish Vaswani", "J. R. R. Tolkien", "Ludwig van Beethoven": 2 to 5 words, each a capital
+/// word, an initial or a particle, with no digits and none of the words an institution uses.
+priv fn is_name(name: str) -> bool {
+    if name.contains("@") || name.contains("(") || name.contains(":") || name.contains("/") { return false }
+    let words: u64 = 0
+    let real: u64 = 0
+    for word in name.split(" ") {
+        if word.len() == 0 { continue }
+        words += 1
+        let lower = std.text.lower(word)
+        if is_particle(lower) { continue }
+        if not_a_name_word(lower) { return false }
+        let first = word.byte(0)
+        if !(std.text.is_ascii_upper(first) || first >= 0x80) { return false }
+        for i in 0..word.len() {
+            if std.text.is_ascii_digit(word.byte(i)) { return false }
+        }
+        if letters(word) >= 2 && !word.ends_with(".") { real += 1 }
+    }
+    words >= 2 && words <= 5 && real >= 1
+}
+
+priv fn is_particle(w: str) -> bool {
+    for p in PARTICLES {
+        if p == w { return true }
+    }
+    false
+}
+
+priv fn not_a_name_word(w: str) -> bool {
+    let bare = if w.ends_with(".") || w.ends_with(",") { w[..w.len() - 1].clone() } else { w.clone() }
+    for bad in NOT_NAMES {
+        if bad == bare { return true }
+    }
+    false
+}
+
+const PARTICLES: [str; 19] = ["van", "von", "de", "der", "den", "del", "della", "di", "da", "du", "le", "la", "bin", "al", "y", "dos", "das", "ten", "ter"]
+
+const NOT_NAMES: [str; 92] = [
+    "university", "universität", "université", "universidad", "universidade", "universita", "institute", "institut",
+    "department", "dept", "laboratory", "laboratories", "lab", "labs", "school", "college", "center", "centre",
+    "inc", "ltd", "llc", "corporation", "corp", "company", "group", "faculty", "academy", "foundation",
+    "hospital", "national", "technology", "technologies", "sciences", "science", "engineering", "computer",
+    "computing", "research", "brain", "google", "microsoft", "meta", "facebook", "deepmind", "openai", "amazon",
+    "apple", "nvidia", "ibm", "mit", "csail", "stanford", "berkeley", "harvard", "oxford", "cambridge",
+    "eth", "epfl", "usa", "uk", "the", "report", "preprint", "draft", "submitted", "review",
+    "conference", "workshop", "proceedings", "journal", "volume", "abstract", "introduction", "keywords",
+    "thesis", "chapter", "press", "version", "equal", "contribution", "corresponding", "january", "february",
+    "march", "april", "june", "july", "august", "september", "october", "november", "december",
+]
+
+/// A PDF title field that names the paper, not the file or the tool that made it.
+priv fn looks_like_title(t: str) -> bool {
+    if t.len() < 8 || !t.contains(" ") { return false }
+    let lower = std.text.lower(t)
+    for bad in [".pdf", ".doc", ".docx", ".tex", ".dvi", ".ps", ".indd"] {
+        if lower.ends_with(bad) { return false }
+    }
+    for bad in ["microsoft word", "untitled", "title", "manuscript", "paper", "slide", "document", "doi:", "10."] {
+        if lower.starts_with(bad) && (bad.len() > 5 || lower.len() < bad.len() + 3) { return false }
+    }
+    letters(t) * 2 > t.len()
+}
+
+/// A first-page line that could be (part of) a title.
+priv fn worth_a_title(t: str) -> bool {
+    let s = squash(t)
+    if s.len() < 3 { return false }
+    let lower = std.text.lower(s)
+    if lower.starts_with("arxiv") || lower.starts_with("doi") || lower.starts_with("http") { return false }
+    letters(s) * 2 > s.len()
+}
+
+priv fn letters(t: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if std.text.is_ascii_alpha(b) || b >= 0x80 { n += 1 }
+    }
+    n
+}
+
+/// Authors from a PDF's author field: "A; B", "A, B and C", "Last, First; Last, First".
+pub fn split_authors(s: str) -> Vec<str> {
+    let field = squash(s)
+    if field.len() == 0 { return [] }
+    let out: Vec<str> = []
+    if field.contains(";") {
+        for part in field.split(";") { add_author(mut out, flip_name(part.trim())) }
+        return out
+    }
+    let commas = std.text.replace(std.text.replace(std.text.replace(field, " and ", ","), " & ", ","), ", and", ",")
+    for part in commas.split(",") { add_author(mut out, part.trim().clone()) }
+    out
+}
+
+/// "Last, First" as "First Last".
+priv fn flip_name(name: str) -> str {
+    let comma = name.find(",") catch { NotFound => return name.clone() }
+    let last = name[..comma].trim()
+    let first = name[comma + 1..].trim()
+    if first.len() == 0 { return last.clone() }
+    "$first $last"
+}
+
+priv fn add_author(mut out: Vec<str>, name: str) {
+    if name.len() < 2 || name.contains("@") || letters(name) == 0 || out.len() >= 100 { return }
+    if !out.contains(name) { out.push(name.clone()) }
+}
+
+/// The year the paper is from: its arXiv identifier, a "©"/"published" year on its first
+/// pages, then the PDF's creation date. 0 if none of them says.
+pub fn find_year(meta_date: str, arxiv: str, text: str, this_year: u64) -> u64 {
+    if arxiv.len() >= 4 && arxiv.byte(4) == '.' {
+        let yy = std.num.parse_u64(arxiv[0..2]) ?? 0
+        if yy >= 7 { return 2000 + yy }
+    } else if arxiv.contains("/") {
+        let at = (arxiv.find("/") ?? 0) + 1
+        let yy = std.num.parse_u64(arxiv[at..at + 2]) ?? 0
+        return if yy >= 91 { 1900 + yy } else { 2000 + yy }
+    }
+    let lower = std.text.lower(text[..text.floor_char_boundary(std.num.min(text.len(), 20000))])
+    for marker in ["©", "copyright", "published", "accepted", "proceedings of", "conference on"] {
+        let from: u64 = 0
+        loop {
+            let at = std.text.find_from(lower, marker, from) catch { NotFound => break }
+            from = at + marker.len()
+            let y = year_in(lower, from, std.num.min(lower.len(), from + 60), this_year)
+            if y > 0 { return y }
+        }
+    }
+    // A PDF date is digits run together: "D:20210301120000Z".
+    let date = meta_date.trim()
+    let digits = if date.starts_with("D:") { date[2..].clone() } else { date.clone() }
+    if digits.len() < 4 { return 0 }
+    let y = std.num.parse_u64(digits[0..4]) ?? 0
+    if y >= 1900 && y <= this_year + 1 { y } else { 0 }
+}
+
+/// The first plausible year (1900 to `this_year` + 1) in `s[from..to]`.
+priv fn year_in(s: str, from: u64, to: u64, this_year: u64) -> u64 {
+    let i = from
+    while i + 4 <= to {
+        let ok = std.text.is_ascii_digit(s.byte(i)) && std.text.is_ascii_digit(s.byte(i + 1))
+            && std.text.is_ascii_digit(s.byte(i + 2)) && std.text.is_ascii_digit(s.byte(i + 3))
+        let alone = (i == 0 || !std.text.is_ascii_digit(s.byte(i - 1))) && (i + 4 >= s.len() || !std.text.is_ascii_digit(s.byte(i + 4)))
+        if ok && alone {
+            let y = std.num.parse_u64(s[i..i + 4]) ?? 0
+            if y >= 1900 && y <= this_year + 1 { return y }
+        }
+        i += 1
+    }
+    0
+}
+
+/// The abstract: what follows an "Abstract" heading, up to the introduction or keywords, as one
+/// paragraph (line-end hyphens joined). "" if there's no such heading.
+pub fn find_summary(text: str) -> str {
+    let lower = std.text.lower(text[..text.floor_char_boundary(std.num.min(text.len(), 60000))])
+    let at = heading_at(lower, "abstract")
+    if at == std.u64.MAX { return "" }
+    let start = at + 8
+    while start < lower.len() && (std.text.is_ascii_space(lower.byte(start)) || lower.byte(start) == '.' || lower.byte(start) == ':' || lower.byte(start) == '-') {
+        start += 1
+    }
+    // "—" (and other dashes) after the heading.
+    if lower[start..].starts_with("—") || lower[start..].starts_with("–") { start += 3 }
+    let end = std.num.min(lower.len(), start + 3000)
+    for stop in ["\n1 introduction", "\n1. introduction", "\ni. introduction", "\nintroduction", "\nkeywords", "\nkey words", "\nindex terms", "\nccs concepts", "\n1 background", "\n1 motivation"] {
+        let hit = std.text.find_from(lower, stop, start) catch { NotFound => continue }
+        if hit < end { end = hit }
+    }
+    if end <= start { return "" }
+    let raw = text[text.floor_char_boundary(start)..text.floor_char_boundary(end)].clone()
+    let joined = std.text.replace(std.text.replace(raw, "-\n", ""), "\n", " ")
+    squash(joined)
+}
+
+/// Where `word` starts a line of `lower` (or the text), or u64 MAX.
+priv fn heading_at(lower: str, word: str) -> u64 {
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(lower, word, from) catch { NotFound => return std.u64.MAX }
+        let line_start = at == 0 || lower.byte(at - 1) == '\n' || lower.byte(at - 1) == ' ' && (at < 2 || lower.byte(at - 2) == '\n')
+        let after = at + word.len()
+        let word_ends = after >= lower.len() || !std.text.is_ascii_alpha(lower.byte(after))
+        if line_start && word_ends { return at }
+        from = after
+    }
+}
+
+/// `s` with runs of whitespace as one space, trimmed.
+pub fn squash(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_space(b) || b == 0x0c {
+            space = out.len() > 0
+            i += 1
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        // Whole characters, so text in any script comes through.
+        let w = std.num.min(std.text.scalar_len(b), s.len() - i)
+        out.push(s[i..i + w])
+        i += w
+    }
+    out
+}
+
+// ---------------------------------------------------------------- literature notes
+
+/// A citation key, Better BibTeX style: first author's last name, year, first real title word
+/// ("vaswani2017attention"), with a, b, c... when `taken` has it already.
+pub fn citekey(p: Paper, taken: Vec<str>) -> str {
+    let word = ""
+    for part in p.title.split(" ") {
+        // The title word keeps its digits: "DeepSeek-V3" is "deepseekv3".
+        let w = ascii_word(part, true)
+        if w.len() > 0 && !is_stop_word(w) {
+            word = w
+            break
+        }
+    }
+    let base = ""
+    if p.authors.len() > 0 {
+        let name = p.authors[0]
+        let last = name[(name.rfind(" ") ?? 0)..].trim()
+        base.push(ascii_word(last, false))
+        if p.year > 0 { base.push_u64(p.year) }
+        base.push(word)
+    } else {
+        // No author: the title word leads ("bert2018"), so the key doesn't start with a year;
+        // a dash keeps a word's own digits apart from the year ("deepseekv3-2024").
+        let digit_end = word.len() > 0 && std.text.is_ascii_digit(word.byte(word.len() - 1))
+        base.push(word)
+        if p.year > 0 {
+            if digit_end { base.push("-") }
+            base.push_u64(p.year)
+        }
+    }
+    if base.len() == 0 { base.push("paper") }
+    if !taken.contains(base) { return base }
+    for suffix in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"] {
+        let key = "$base$suffix"
+        if !taken.contains(key) { return key }
+    }
+    base
+}
+
+priv fn is_stop_word(w: str) -> bool {
+    for s in STOP_WORDS {
+        if s == w { return true }
+    }
+    false
+}
+
+const STOP_WORDS: [str; 22] = ["a", "an", "the", "on", "of", "in", "for", "to", "and", "with", "towards", "toward", "is", "are", "via", "from", "by", "at", "how", "what", "why", "do"]
+
+/// `word` in lowercase ASCII letters (and digits, if `digits`): accents dropped ("Müller" is
+/// "muller"), the rest removed.
+priv fn ascii_word(word: str, digits: bool) -> str {
+    let out = ""
+    for c: u32 in word.chars() {
+        let folded = fold_accent(std.text.from_scalar(c))
+        for i in 0..folded.len() {
+            let b = folded.byte(i)
+            if std.text.is_ascii_alpha(b) || (digits && std.text.is_ascii_digit(b) && out.len() > 0) {
+                out.push_byte(std.text.ascii_lower(b))
+            }
+        }
+    }
+    out
+}
+
+priv fn fold_accent(s: str) -> str {
+    for pair in ACCENTS {
+        if pair.0.contains(s) { return pair.1.clone() }
+    }
+    if s == "ß" { return "ss" }
+    s.clone()
+}
+
+const ACCENTS: [(str, str); 12] = [
+    ("áàâäãåāăą", "a"), ("ÁÀÂÄÃÅĀĂĄ", "a"), ("éèêëēėęě", "e"), ("ÉÈÊËĒĖĘĚ", "e"),
+    ("íìîïīį", "i"), ("ÍÌÎÏĪĮ", "i"), ("óòôöõøō", "o"), ("ÓÒÔÖÕØŌ", "o"),
+    ("úùûüūůű", "u"), ("ÚÙÛÜŪŮŰ", "u"), ("ñńňçćčšśžźżýÿ", "nnncccsszzzyy"), ("ÑŃŇÇĆČŠŚŽŹŻÝ", "nnncccsszzzy"),
+]
+
+/// A file name for the paper's note: its title without characters a vault path can't hold,
+/// cut to 100 bytes at a word. "" when the title gives nothing.
+pub fn note_name(title: str) -> str {
+    let out = ""
+    for c: u32 in title.chars() {
+        let s = std.text.from_scalar(c)
+        if "\\/:*?\"<>|#^[]".contains(s) || s.len() == 1 && s.byte(0) < 0x20 { out.push(" ") } else { out.push(s) }
+    }
+    let name = squash(out)
+    if name.len() > 100 {
+        let cut = name.floor_char_boundary(100)
+        let space = name[..cut].rfind(" ") ?? cut
+        name = name[..if space > 40 { space } else { cut }].clone()
+    }
+    while name.ends_with(".") || name.ends_with(" ") { name = name[..name.len() - 1].clone() }
+    name
+}
+
+/// Where a literature note points, and when the paper was added ("YYYY-MM-DD", or "").
+pub struct NoteLinks {
+    pub pdf: str
+    pub highlights: str
+    pub added: str = ""
+}
+
+/// The literature note for a paper: properties (title, authors, year, ids, `key`, the PDF,
+/// status), then a byline, the abstract and where its highlights live.
+pub fn note(p: Paper, key: str, links: NoteLinks) -> str {
+    let pdf_path = links.pdf
+    let highlights_path = links.highlights
+    let added = links.added
+    let out = "---\n"
+    out.push("title: ${yaml(p.title)}\n")
+    if p.authors.len() > 0 {
+        out.push("authors:\n")
+        for a in p.authors { out.push("  - ${yaml(a)}\n") }
+    }
+    if p.year > 0 { out.push("year: ${p.year}\n") }
+    if p.doi.len() > 0 { out.push("doi: ${yaml(p.doi)}\n") }
+    if p.arxiv.len() > 0 { out.push("arxiv: ${yaml(p.arxiv)}\n") }
+    out.push("citekey: $key\n")
+    out.push("pdf: \"[[$pdf_path]]\"\n")
+    out.push("status: unread\n")
+    if added.len() > 0 { out.push("added: $added\n") }
+    out.push("tags:\n  - paper\n---\n\n")
+    out.push("# ${if p.title.len() > 0 { p.title.clone() } else { nosk.links.display_name(pdf_path) }}\n\n")
+    let byline: Vec<str> = []
+    if p.authors.len() > 0 {
+        let names = if p.authors.len() > 6 { "${p.authors[0]} et al." } else { std.text.join(p.authors, ", ") }
+        byline.push(names)
+    }
+    if p.year > 0 {
+        let y = ""
+        y.push_u64(p.year)
+        byline.push(y)
+    }
+    if p.doi.len() > 0 { byline.push("[doi](https://doi.org/${p.doi})") }
+    if p.arxiv.len() > 0 { byline.push("[arXiv](https://arxiv.org/abs/${p.arxiv})") }
+    if byline.len() > 0 { out.push("${std.text.join(byline, " · ")}\n\n") }
+    out.push("Read it: [[$pdf_path]] · Highlights: [[$highlights_path]]\n\n")
+    if p.summary.len() > 0 { out.push("## Abstract\n\n> ${p.summary}\n\n") }
+    out.push("## Notes\n\n")
+    out
+}
+
+/// A YAML scalar for a frontmatter value, always double-quoted. nosk's (and Obsidian's) readers
+/// only strip the outer quotes, so a `"` inside becomes `'`.
+priv fn yaml(s: str) -> str {
+    let v = std.text.replace(squash(s), "\"", "'")
+    "\"$v\""
+}
+
+// ---------------------------------------------------------------- the vault's paper notes
+
+/// Every note whose `pdf` property links to a PDF in the vault, as (note, pdf) pairs.
+pub fn paper_notes(mut v: nosk.vault.Vault) -> Vec<(str, str)> {
+    v.ready()
+    let out: Vec<(str, str)> = []
+    for f in v.files() {
+        if f.kind != .Note || !f.text.starts_with("---") { continue }
+        let split = nosk.note.split_frontmatter(f.text)
+        let .Some(.Text(value)) = split.props.get("pdf") else { continue }
+        let target = link_target(value)
+        if target.len() == 0 { continue }
+        let .Some(hit) = v.links().resolve_wikilink(target, f.path) else { continue }
+        if std.text.lower(hit).ends_with(".pdf") { out.push((f.path.clone(), hit)) }
+    }
+    out
+}
+
+/// "[[Papers/a.pdf|A]]" (or a bare path) as "Papers/a.pdf".
+priv fn link_target(value: str) -> str {
+    let v = value.trim()
+    let inner = if v.starts_with("[[") && v.ends_with("]]") { v[2..v.len() - 2].clone() } else { v.clone() }
+    let bar = inner.find("|") ?? inner.len()
+    let hash = inner.find("#") ?? inner.len()
+    inner[..std.num.min(bar, hash)].trim().clone()
+}

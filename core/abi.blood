@@ -203,6 +203,94 @@ pub fn c_full_text(handle: u64, query: [u8], limit: u32, mut out: [u8]) -> i64 {
             f.str(h.path)
             f.str(h.name)
             f.str(h.snippet)
+            f.u64(h.page)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------- papers
+
+/// What a paper is (`nosk.papers.read`). Fields in: [PDF title, PDF author, PDF date, first-page
+/// lines, text of the first pages, this year], the lines one per "\n" as "size<TAB>text" (size in
+/// tenths of a point). Fields out: [title, year, doi, arxiv, abstract, author...].
+@export("nosk_paper_read")
+pub fn c_paper_read(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(f) = read_fields(blob) else { return BAD_UTF8 }
+    if f.len() != 6 { return BAD_UTF8 }
+    let lines: Vec<nosk.papers.Line> = []
+    for row in f[3].split("\n") {
+        let tab = row.find("\t") catch { NotFound => continue }
+        lines.push(nosk.papers.Line { size: std.num.parse_u64(row[..tab]) ?? 0, text: row[tab + 1..].clone() })
+    }
+    let p = nosk.papers.read(f[0], f[1], f[2], lines, f[4], std.num.parse_u64(f[5]) ?? 0)
+    let o = Fields.new()
+    o.str(p.title)
+    o.u64(p.year)
+    o.str(p.doi)
+    o.str(p.arxiv)
+    o.str(p.summary)
+    for a in p.authors { o.str(a) }
+    finish(o.buf.view_of(), mut out)
+}
+
+/// A paper's literature note. Fields in: [title, year, doi, arxiv, abstract, PDF path, highlights
+/// path, date added, citekeys already taken (one per "\n"), author...]. Fields out: [citekey, note
+/// file name (no folder or ".md"; "" if the title gives none), note text].
+@export("nosk_paper_note")
+pub fn c_paper_note(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(f) = read_fields(blob) else { return BAD_UTF8 }
+    if f.len() < 9 { return BAD_UTF8 }
+    let authors: Vec<str> = []
+    for i in 9..f.len() { authors.push(f[i].clone()) }
+    let p = nosk.papers.Paper {
+        title: f[0].clone(),
+        year: std.num.parse_u64(f[1]) ?? 0,
+        doi: f[2].clone(),
+        arxiv: f[3].clone(),
+        summary: f[4].clone(),
+        authors,
+    }
+    let taken: Vec<str> = []
+    for k in f[8].split("\n") {
+        if k.len() > 0 { taken.push(k.clone()) }
+    }
+    let key = nosk.papers.citekey(p, taken)
+    let o = Fields.new()
+    o.str(key)
+    o.str(nosk.papers.note_name(p.title))
+    o.str(nosk.papers.note(p, key, nosk.papers.NoteLinks { pdf: f[5].clone(), highlights: f[6].clone(), added: f[7].clone() }))
+    finish(o.buf.view_of(), mut out)
+}
+
+/// Keep a paper's text for search (its pages joined by form feeds).
+@export("nosk_paper_set")
+pub fn c_paper_set(handle: u64, path: [u8], body: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    let .Some(t) = text(body) else { return BAD_UTF8 }
+    with_vault(handle) { v =>
+        v.set_paper(p, t)
+        0
+    }
+}
+
+/// Drop a paper's text: 1 if it had some, 0 if not.
+@export("nosk_paper_remove")
+pub fn c_paper_remove(handle: u64, path: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    with_vault(handle) { v => if v.remove_paper(p) { 1 } else { 0 } }
+}
+
+/// Notes whose `pdf` property links to a PDF in the vault: fields [note, pdf] per note.
+@export("nosk_paper_notes")
+pub fn c_paper_notes(handle: u64, mut out: [u8]) -> i64 {
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for pair in nosk.papers.paper_notes(mut v) {
+            f.str(pair.0)
+            f.str(pair.1)
         }
         0
     }

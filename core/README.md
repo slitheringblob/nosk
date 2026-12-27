@@ -4,7 +4,7 @@ nosk's logic, written in [Blood](https://github.com/anomalyco/blood) and compile
 (`frontend/nosk.wasm`). The browser code only moves bytes in and out
 (`frontend/js/vault/core.js`). The core holds every decision about a vault: how links resolve,
 how edits merge, where daily notes go, what search finds, how the editor highlights, and how the
-graph of notes is built and laid out.
+graph of notes is built and laid out, and what paper a PDF is.
 
 | File | What it decides |
 |---|---|
@@ -17,6 +17,7 @@ graph of notes is built and laid out.
 | `highlight.blood` | The editor's highlighted copy of a note (same characters, wrapped in spans) |
 | `graph.blood` | The graph view's nodes and edges: notes, attachments, tags, unresolved links, folder and tag groups, a note's neighbourhood (Blood's `graph` package) |
 | `layout.blood` | Force-directed layout: springs, Barnes–Hut repulsion, pinning for drags |
+| `papers.blood` | Paper ingest: what paper a PDF is (title, authors, year, DOI, arXiv id, abstract) from its metadata and page-1 text, citekeys, literature notes, which note belongs to which PDF |
 | `abi.blood` | The WebAssembly exports `core.js` calls |
 
 ## Build and test
@@ -53,10 +54,13 @@ Measured in Node against the JS originals:
   6 ms). Backlinks went from 258 ms to 0.3 ms: links are resolved once per note and kept until
   the set of paths changes. The layout runs about 4 ms a tick against 5 ms for the same
   algorithm in JS (V8), so it settles in about 0.9 s; the app runs it in a worker.
+- **Papers:** a 53-page paper is read in about 0.5 s (pdf.js, in its worker); working out what
+  paper it is takes the core under 3 ms.
 
 Done:
 
-1. Links, merge, daily notes, frontmatter and tags, search, highlighting, the graph view.
+1. Links, merge, daily notes, frontmatter and tags, search (notes and the text of papers, with
+   page numbers), highlighting, the graph view, paper ingest.
 
 Next:
 

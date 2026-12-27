@@ -10,6 +10,8 @@ pub struct Hit {
     pub name: str
     /// HTML: escaped text with <mark>s.
     pub snippet: str
+    /// For a paper, the page of its first match (from 1); 0 for a note.
+    pub page: u64 = 0
 }
 
 /// Order like the browser's `localeCompare` for names: case-insensitive, lowercase first on ties.
@@ -73,35 +75,66 @@ pub fn full_text(mut v: nosk.vault.Vault, query: str, limit: u64) -> Vec<Hit> {
     }
     v.ready()
     let docs = v.docs()
-    // (score, index)
-    let hits: Vec<(u64, u64)> = []
+    let papers = v.papers()
+    // (score, index, is a paper)
+    let hits: Vec<(u64, u64, bool)> = []
     for i in 0..docs.len() {
         let doc = docs[i]
         if !has_tags(doc.tags, tag_terms) { continue }
-        let score: u64 = 0
-        let ok = for term in text_terms {
-            let in_name = doc.lower_name.contains(term)
-            let count = std.text.count(doc.lower_body, term)
-            if !in_name && count == 0 && !doc.lower_path.contains(term) { break false }
-            score += (if in_name { 20 } else { 0 }) + std.num.min(count, 10)
-        } else {
-            true
+        if score_doc(doc, text_terms) is .Some(score) { hits.push((score, i, false)) }
+    }
+    // Papers have no tags, so a #tag query never finds one.
+    if tag_terms.is_empty() {
+        for i in 0..papers.len() {
+            let doc = papers[i]
+            if !v.has(doc.path) { continue }
+            if score_doc(doc, text_terms) is .Some(score) { hits.push((score, i, true)) }
         }
-        if ok { hits.push((score, i)) }
     }
     hits.sort_by { a, b =>
+        let pa = if a.2 { papers[a.1].path } else { docs[a.1].path }
+        let pb = if b.2 { papers[b.1].path } else { docs[b.1].path }
         match b.0.cmp(a.0) {
-            .Equal => locale_cmp(docs[a.1].path, docs[b.1].path)
+            .Equal => locale_cmp(pa, pb)
             other => other
         }
     }
     let out: Vec<Hit> = []
     for h in hits {
         if out.len() >= limit { break }
-        let doc = docs[h.1]
-        out.push(Hit { path: doc.path.clone(), name: doc.name.clone(), snippet: snippet(doc, text_terms) })
+        let doc = if h.2 { papers[h.1] } else { docs[h.1] }
+        let page = if h.2 { page_of(doc, text_terms) } else { 0 }
+        out.push(Hit { path: doc.path.clone(), name: doc.name.clone(), snippet: snippet(doc, text_terms), page })
     }
     out
+}
+
+/// How well `doc` matches: every term must be in its name, path or body.
+priv fn score_doc(doc: nosk.vault.Doc, terms: Vec<str>) -> Option<u64> {
+    let score: u64 = 0
+    for term in terms {
+        let in_name = doc.lower_name.contains(term)
+        let count = std.text.count(doc.lower_body, term)
+        if !in_name && count == 0 && !doc.lower_path.contains(term) { return .None }
+        score += (if in_name { 20 } else { 0 }) + std.num.min(count, 10)
+    }
+    .Some(score)
+}
+
+/// The page (from 1) of a paper's first match: one more than the form feeds before it.
+priv fn page_of(doc: nosk.vault.Doc, terms: Vec<str>) -> u64 {
+    let at = first_hit(doc, terms)
+    if at == std.u64.MAX { return 1 }
+    1 + std.text.count(doc.body[..doc.body.floor_char_boundary(at)], "\x0c")
+}
+
+/// Where the first of `terms` appears in `doc`'s body, or u64 MAX.
+priv fn first_hit(doc: nosk.vault.Doc, terms: Vec<str>) -> u64 {
+    let at = std.u64.MAX
+    for t in terms {
+        if find_in_body(doc, t) is .Some(i) { at = std.num.min(at, i) }
+    }
+    at
 }
 
 /// Every tag term is a tag of the note, or a parent of one ("a" matches "a/b").
@@ -143,10 +176,7 @@ pub fn squash_space(s: str) -> str {
 
 /// Around the first hit: 50 bytes before and 90 after, with the terms marked.
 pub fn snippet(doc: nosk.vault.Doc, terms: Vec<str>) -> str {
-    let at = std.u64.MAX
-    for t in terms {
-        if find_in_body(doc, t) is .Some(i) { at = std.num.min(at, i) }
-    }
+    let at = first_hit(doc, terms)
     let body = doc.body
     if at == std.u64.MAX {
         let end = body.floor_char_boundary(std.num.min(120, body.len()))

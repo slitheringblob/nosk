@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' blob: data: https:; connect-src 'self' blob: data: https://api.github.com; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' blob: data: https:; connect-src 'self' blob: data: https://api.github.com https://api.crossref.org https://api.datacite.org; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
     <meta name="referrer" content="no-referrer">
     <title>nosk</title>
     <meta name="description" content="Read and edit your markdown notes in any browser, straight from GitHub.">
@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="css/vault.css">
     <link rel="stylesheet" href="css/pdf.css">
     <link rel="stylesheet" href="css/graph.css">
+    <link rel="stylesheet" href="css/papers.css">
     <link rel="stylesheet" href="css/print.css" media="print">
     <link rel="stylesheet" href="lib/katex/katex.min.css">
     <link rel="stylesheet" id="hljs-theme" href="lib/highlight-github-dark.min.css">
@@ -79,6 +80,7 @@
                 <nav id="crumbs" class="crumbs" aria-label="Current location"></nav>
                 <div class="topbar__spacer"></div>
                 <a id="open-graph" class="btn btn-ghost btn-sm" href="#/graph" title="Graph view (Alt+G)">graph</a>
+                <a id="open-papers" class="btn btn-ghost btn-sm" href="#/papers" title="Papers (Alt+P)">papers</a>
                 <button id="open-today" type="button" class="btn btn-ghost btn-sm" title="Today's note (Alt+D)">today</button>
                 <button id="open-search" type="button" class="btn btn-ghost btn-sm" title="Search all notes">search <kbd>/</kbd></button>
             </header>

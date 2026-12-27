@@ -28,7 +28,13 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
 - **Read and annotate PDFs.** PDFs open in a reader with find, zoom and dark pages. Select text
   to highlight it or add a comment; every highlight is listed beside the pages. Link to a page
   with `[[paper.pdf#page=3]]`, or show it in a note with `![[paper.pdf#page=3]]`.
-- **Find anything.** Jump to a note with `⌘O`, search every word with `/`, filter by `#tag`.
+- **Keep a paper library.** nosk reads every PDF in the vault and works out the paper: title,
+  authors, year, DOI or arXiv id, and abstract. Papers (`Alt+P`) lists them all. One click writes
+  a literature note with those as properties, a citekey, and links to the PDF and its highlights;
+  on the desktop, a PDF you drop into the folder gets its note by itself. Search covers the text
+  of every paper, and a hit opens the PDF at its page.
+- **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
+  filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,
   attachments and unresolved links if you want them; drag, zoom, pinch, search, click to open.
   `Alt+L` shows the open note's neighbourhood beside it. Thousands of notes stay smooth.
@@ -69,6 +75,44 @@ so PDF++ draws them too:
 `selection=` marks the passage (text items and character offsets on that page). If it no longer
 fits the page, nosk finds the quote instead. Edit the note by hand as you like: everything else in
 it is left alone, and a highlight nosk can't place is still listed, never lost.
+
+## Papers
+
+nosk reads each PDF once per device, with pdf.js in the background, and keeps what it found. The
+core then works out what paper it is: the PDF's title if it's a real one (not "Microsoft Word -
+final.docx"), otherwise the biggest text on page 1; authors from the PDF, or from the names under
+the title; the year from the arXiv id, a copyright or "published" line, or the file's date; the
+DOI or arXiv id; and the abstract. On the desktop every PDF is read. In the browser a PDF is read
+when you open it, or all at once from Papers, so your phone doesn't download your whole library.
+
+A literature note is a plain note, so it syncs, links, and shows in the graph like any other:
+
+```markdown
+---
+title: "Attention Is All You Need"
+authors:
+  - "Ashish Vaswani"
+  - "Noam Shazeer"
+year: 2017
+arxiv: "1706.03762"
+citekey: vaswani2017attention
+pdf: "[[Papers/attention.pdf]]"
+status: unread
+added: 2026-12-27
+tags:
+  - paper
+---
+```
+
+…followed by a byline, links to the PDF and its highlights, the abstract, and a `## Notes`
+heading for you. Citekeys follow Better BibTeX (`vaswani2017attention`) and stay unique in the
+vault. A note counts as a paper's note when its `pdf` property links that PDF, so you can write
+or rename them yourself.
+
+Settings → papers picks the folder for these notes (next to each PDF by default) and whether new
+PDFs get one by themselves. **Online lookups** (off by default) fill in clean titles, authors and
+abstracts from Crossref or DataCite when a note is written; turning them on sends each paper's
+DOI to that service, and nothing else ever leaves your device.
 
 ## On your desktop
 
