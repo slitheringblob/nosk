@@ -1,0 +1,569 @@
+// The desktop app's local server: it serves the nosk web app and gives it the vault on disk.
+// It listens on 127.0.0.1 only. The page proves itself with a cookie set from the launch URL's
+// key, plus an `X-Nosk` header on every API call (which a page on another origin can't send
+// without a CORS preflight this server never approves), and the Host header must name this
+// server, so neither other sites nor DNS rebinding can reach the vault.
+namespace desk.server
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct VaultRef {
+    pub path: str,
+    pub mode: str,
+    pub name: str = "",
+}
+
+/// What the desktop app remembers between runs (~/.config/nosk/desktop.json).
+@derive(std.Json, std.Show, std.Eq)
+pub struct Settings {
+    pub vaults: Vec<VaultRef> = [],
+    pub last: str = "",
+}
+
+pub struct Change {
+    pub version: u64,
+    pub path: str,
+}
+
+pub struct State {
+    pub app_dir: str,
+    pub token: str,
+    pub port: u16,
+    pub home: str,
+    pub config_path: str,
+    pub settings: Settings,
+    /// The open vault's folder, "" when none is open.
+    pub root: str = "",
+    /// "folder" or "git".
+    pub mode: str = "",
+    pub index: Map<str, desk.vault.Entry>,
+    /// Goes up by one for every change to a file in the open vault.
+    pub version: u64 = 1,
+    pub log: Vec<Change> = [],
+    /// Changes at or below this version have dropped out of `log`.
+    pub floor: u64 = 1,
+    /// When the page last called (Clock ns).
+    pub last_seen: u64 = 0,
+    /// The root the watcher should be attached to; the tick loop catches up.
+    pub watch_root: str = "",
+}
+
+priv const LOG_MAX: u64 = 20000
+/// Text this size or smaller comes with the listing; larger files are fetched when opened.
+priv const EAGER_TEXT: u64 = 2 * 1024 * 1024
+
+@derive(std.Json)
+pub struct FileOut {
+    pub path: str,
+    pub kind: str,
+    pub size: u64,
+    pub mtime: i64,
+    pub text: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct FilesOut {
+    version: u64,
+    files: Vec<FileOut>,
+}
+
+@derive(std.Json)
+priv struct ChangesOut {
+    version: u64,
+    reset: bool = false,
+    changed: Vec<FileOut> = [],
+    removed: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct StateOut {
+    app: str,
+    mode: str,
+    root: str,
+    name: str,
+    version: u64,
+    home: str,
+    vaults: Vec<VaultRef>,
+    git: desk.git.Info,
+}
+
+@derive(std.Json)
+priv struct OpenIn {
+    path: str,
+    mode: str,
+    create: bool = false,
+}
+
+@derive(std.Json)
+priv struct CloneIn {
+    url: str,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct DirsOut {
+    path: str,
+    parent: str,
+    exists: bool,
+    git: bool,
+    dirs: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Move {
+    from: str,
+    to: str,
+}
+
+@derive(std.Json)
+priv struct MoveIn {
+    moves: Vec<Move>,
+}
+
+@derive(std.Json)
+priv struct SyncIn {
+    held: Vec<str> = [],
+    stamp: str = "",
+}
+
+@derive(std.Json)
+priv struct SyncOut {
+    version: u64,
+    result: desk.git.Synced,
+}
+
+@derive(std.Json)
+priv struct WriteOut {
+    version: u64,
+    entry: desk.vault.Entry,
+}
+
+@derive(std.Json)
+priv struct VersionOut {
+    version: u64,
+    trashed: str = "",
+}
+
+@derive(std.Json)
+priv struct ErrorOut {
+    error: str,
+}
+
+pub layer App.Desk(state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // One catch-all per method; `answer` routes by path.
+        b.add(.Get, "/", 0u32)?
+        b.add(.Get, "/*rest", 1u32)?
+        b.add(.Put, "/*rest", 2u32)?
+        b.add(.Post, "/*rest", 3u32)?
+        b.add(.Delete, "/*rest", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        std.sync.Shared.with_mutex(state, { mut s => answer(mut s, req) })
+    }
+}
+
+// ------------------------------------------------------------ requests
+
+/// Answers one request against the server state.
+pub fn answer(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if !host_ok(s, req) { return http.Response.text(421u16, "Wrong host.\n") }
+    let raw_path = std.text.from_utf8_lossy(req.path())
+    let path = decode(raw_path)
+    if path == "/open" { return open_page(s, req) }
+    if !path.starts_with("/api/") { return app_file(s, path) }
+    if path.starts_with("/api/raw/") {
+        if !authorized(s, req, false) { return denied() }
+        s.last_seen = std.sys.Clock.now()
+        return raw(s, path["/api/raw/".len()..path.len()].clone())
+    }
+    if !authorized(s, req, true) { return denied() }
+    s.last_seen = std.sys.Clock.now()
+    let q = std.text.from_utf8_lossy(req.query())
+    let method = req.method()
+    try { api(mut s, method, path, q, req)? } catch {
+        desk.vault.Refused { reason } => error(400u16, reason)
+        desk.git.Failed { message } => error(500u16, message)
+        std.sys.IoError { path: p, kind } => error(if kind is .NotFound { 404u16 } else { 500u16 }, "${std.sys.IoKind.message(kind)}: ${shown(s, p)}")
+        std.json.Bad { .. } => error(400u16, "That request wasn't valid JSON.")
+    }
+}
+
+priv fn api(mut s: State, method: http.Method, path: str, q: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { desk.vault.Refused, desk.git.Failed, std.sys.IoError, std.json.Bad } {
+    match (method, path) {
+        (.Get, "/api/state") => http.Response.json(200u16, state_out(s))
+        (.Get, "/api/dirs") => http.Response.json(200u16, dirs(s, query_value(q, "path") ?? s.home.clone()))
+        (.Post, "/api/open") => {
+            let body: OpenIn = std.json.decode_bytes(req.body_bytes())?
+            open_vault(mut s, body.path, body.mode, body.create)?
+            http.Response.json(200u16, state_out(s))
+        }
+        (.Post, "/api/close") => {
+            s.root = ""
+            s.mode = ""
+            s.settings.last = ""
+            save_settings(s)
+            http.Response.json(200u16, state_out(s))
+        }
+        (.Post, "/api/clone") => {
+            let body: CloneIn = std.json.decode_bytes(req.body_bytes())?
+            let dest = expand(s, body.path)
+            if exists(dest) { fail desk.vault.Refused { reason: "${dest} already exists. Pick a new folder to clone into." } }
+            desk.git.clone(body.url.trim(), dest)?
+            open_vault(mut s, dest, "git", false)?
+            http.Response.json(200u16, state_out(s))
+        }
+        _ => vault_api(mut s, method, path, q, req)?
+    }
+}
+
+/// Calls that need an open vault.
+priv fn vault_api(mut s: State, method: http.Method, path: str, q: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { desk.vault.Refused, std.sys.IoError, std.json.Bad } {
+    if s.root.len() == 0 { return error(409u16, "No vault is open.") }
+    match (method, path) {
+        (.Get, "/api/files") => {
+            let files: Vec<FileOut> = []
+            for e in s.index.values() { files.push(file_out(s, e)) }
+            files.sort_by { a, b => a.path.cmp(b.path) }
+            http.Response.json(200u16, FilesOut { version: s.version, files })
+        }
+        (.Get, "/api/changes") => http.Response.json(200u16, changes(s, std.num.parse_u64(query_value(q, "since") ?? "0") ?? 0))
+        (.Get, "/api/git") => http.Response.json(200u16, desk.git.info(s.root))
+        (.Put, "/api/file") => {
+            let rel = vault_path(q)?
+            let entry = desk.vault.write(s.root, rel, std.slice.to_vec(req.body_bytes()))?
+            record(mut s, entry.clone())
+            http.Response.json(200u16, WriteOut { version: s.version, entry })
+        }
+        (.Delete, "/api/file") => {
+            let rel = vault_path(q)?
+            let went = desk.vault.trash(s.root, rel)?
+            forget(mut s, rel)
+            http.Response.json(200u16, VersionOut { version: s.version, trashed: went })
+        }
+        (.Post, "/api/move") => {
+            let body: MoveIn = std.json.decode_bytes(req.body_bytes())?
+            for m in body.moves {
+                let from = desk.paths.clean(m.from) ?? fail desk.vault.Refused { reason: "Not a vault path: ${m.from}" }
+                let to = desk.paths.clean(m.to) ?? fail desk.vault.Refused { reason: "Not a vault path: ${m.to}" }
+                desk.vault.rename(s.root, from, to)?
+                forget(mut s, from)
+                touch(mut s, to)
+            }
+            http.Response.json(200u16, VersionOut { version: s.version })
+        }
+        (.Post, "/api/sync") => {
+            let body: SyncIn = std.json.decode_bytes(req.body_bytes())?
+            if s.mode != "git" {
+                reindex(mut s)
+                return http.Response.json(200u16, SyncOut { version: s.version, result: desk.git.Synced { ok: true } })
+            }
+            let result = desk.git.sync(s.root, body.held, body.stamp)
+            for p in result.changed { touch(mut s, p) }
+            http.Response.json(200u16, SyncOut { version: s.version, result })
+        }
+        _ => error(404u16, "No such call: ${path}")
+    }
+}
+
+priv fn vault_path(q: str) -> str fails { desk.vault.Refused } {
+    let p = query_value(q, "path") ?? ""
+    desk.paths.clean(p) ?? fail desk.vault.Refused { reason: "Not a vault path: ${p}" }
+}
+
+priv fn error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorOut { error: message.clone() }).with_header("Cache-Control", "no-store")
+}
+
+priv fn denied() -> http.Response {
+    error(401u16, "Open nosk from your app launcher (or run `nosk`) to use this vault.")
+}
+
+/// An absolute path shown relative to the vault when it's inside it.
+priv fn shown(s: State, path: str) -> str {
+    if s.root.len() > 0 && path.starts_with(s.root) && path.len() > s.root.len() + 1 {
+        return path[s.root.len() + 1..path.len()].clone()
+    }
+    path.clone()
+}
+
+// ------------------------------------------------------------ who may call
+
+priv fn host_ok(s: State, req: http.Request) -> bool {
+    let host = req.header("host") ?? ""
+    host == "127.0.0.1:${s.port}" || host == "localhost:${s.port}"
+}
+
+/// The cookie from the launch URL; for API calls also the X-Nosk header, a same-origin Origin
+/// and Sec-Fetch-Site when the browser sends them.
+pub fn authorized(s: State, req: http.Request, strict: bool) -> bool {
+    if !has_cookie(req.header("cookie") ?? "", s.token) { return false }
+    let site = req.header("sec-fetch-site") ?? "same-origin"
+    if site != "same-origin" && site != "none" { return false }
+    if !strict { return true }
+    if (req.header("x-nosk") ?? "") != "1" { return false }
+    let origin = req.header("origin") ?? ""
+    origin.len() == 0 || origin == "http://127.0.0.1:${s.port}" || origin == "http://localhost:${s.port}"
+}
+
+pub fn has_cookie(header: str, token: str) -> bool {
+    if token.len() == 0 { return false }
+    for part in header.split(";") {
+        if part.trim() == "nosk_key=${token}" { return true }
+    }
+    false
+}
+
+/// `/open?key=…`: the launcher's URL. Sets the cookie and sends the window to the app.
+priv fn open_page(s: State, req: http.Request) -> http.Response {
+    let q = std.text.from_utf8_lossy(req.query())
+    let key = query_value(q, "key") ?? ""
+    if key != s.token || key.len() == 0 {
+        return http.Response.text(403u16, "This link is out of date. Open nosk from your app launcher.\n")
+    }
+    http.Response.empty(303u16)
+        .with_header("Location", "/")
+        .with_header("Set-Cookie", "nosk_key=${s.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
+        .with_header("Cache-Control", "no-store")
+}
+
+// ------------------------------------------------------------ the web app
+
+/// A file of the web app. index.html gets a marker so the page knows it's the desktop app.
+priv fn app_file(s: State, path: str) -> http.Response needs { std.sys.Fs } {
+    let rel = if path == "/" { "index.html" } else { path[1..path.len()].clone() }
+    // No service worker on the desktop: the files are local and always current.
+    if rel == "sw.js" { return http.Response.text(404u16, "Not here.\n") }
+    let .Some(clean) = desk.paths.clean(rel) else { return http.Response.text(404u16, "Not found.\n") }
+    if desk.paths.base_of(clean).starts_with(".") { return http.Response.text(404u16, "Not found.\n") }
+    let full = desk.paths.join(s.app_dir, clean)
+    let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return http.Response.text(404u16, "Not found.\n") }
+    let mime = desk.paths.mime_of(clean)
+    if clean == "index.html" {
+        let html = std.text.from_utf8_lossy(bytes.view_of())
+        let marked = html.replace("<head>", "<head>\n    <meta name=\"nosk-desktop\" content=\"1\" />")
+        return http.Response.text(200u16, marked).with_content_type(mime).with_header("Cache-Control", "no-store")
+    }
+    http.Response.bytes(200u16, bytes).with_content_type(mime).with_header("Cache-Control", "no-cache")
+}
+
+/// A vault file's bytes (images, PDFs, anything the page shows directly).
+priv fn raw(s: State, encoded: str) -> http.Response needs { std.sys.Fs } {
+    if s.root.len() == 0 { return error(409u16, "No vault is open.") }
+    let .Some(rel) = desk.paths.clean(encoded) else { return error(400u16, "Not a vault path.") }
+    let bytes = try { desk.vault.read(s.root, rel)? } catch {
+        desk.vault.Refused { reason } => return error(400u16, reason)
+        std.sys.IoError { .. } => return error(404u16, "Not found: ${rel}")
+    }
+    let mime = desk.paths.mime_of(rel)
+    let answer = http.Response.bytes(200u16, bytes)
+        .with_content_type(mime)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Content-Type-Options", "nosniff")
+    // A vault file opened on its own (an .html or .svg) must not run script as this app. PDFs
+    // are left out: Chrome won't show a PDF in a sandboxed document.
+    if mime == "application/pdf" { return answer }
+    answer.with_header("Content-Security-Policy", "sandbox")
+}
+
+// ------------------------------------------------------------ vaults
+
+priv fn state_out(s: State) -> StateOut needs { std.sys.Process, std.sys.Env } {
+    StateOut {
+        app: "nosk",
+        mode: s.mode.clone(),
+        root: s.root.clone(),
+        name: if s.root.len() > 0 { desk.paths.base_of(s.root) } else { "" },
+        version: s.version,
+        home: s.home.clone(),
+        vaults: s.settings.vaults.clone(),
+        git: if s.mode == "git" { desk.git.info(s.root) } else { desk.git.Info {} },
+    }
+}
+
+/// `~/x` and relative paths start at the home folder; trailing slashes go.
+pub fn expand(s: State, path: str) -> str {
+    let p = path.trim().clone()
+    if p == "~" { return s.home.clone() }
+    if p.starts_with("~/") { p = "${s.home}/${p[2..p.len()]}" }
+    if !p.starts_with("/") { p = "${s.home}/${p}" }
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+priv fn exists(full: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(full)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens a folder as the vault, remembering it for next time.
+pub fn open_vault(mut s: State, path: str, mode: str, create: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { desk.vault.Refused, std.sys.IoError } {
+    let root = expand(s, path)
+    if mode != "folder" && mode != "git" { fail desk.vault.Refused { reason: "Pick a mode: folder or git." } }
+    if !exists(root) {
+        if !create { fail desk.vault.Refused { reason: "${root} doesn't exist." } }
+        std.sys.Fs.make_dir_all(root)?
+    }
+    let real = std.sys.Fs.resolve(root)?
+    let st = std.sys.Fs.stat(real)?
+    if !(st.kind is .Dir) { fail desk.vault.Refused { reason: "${root} isn't a folder." } }
+    if real == s.home || real == "/" { fail desk.vault.Refused { reason: "Pick a folder for your notes, not your whole home folder." } }
+    if mode == "git" && !desk.git.is_repo(real) {
+        fail desk.vault.Refused { reason: "${root} isn't a git repository. Clone one, or open it as a local folder." }
+    }
+    s.root = real.clone()
+    s.mode = mode.clone()
+    s.watch_root = real.clone()
+    s.index = Map.new()
+    for e in move desk.vault.scan(real) { s.index.insert(e.path.clone(), move e) }
+    s.version += 1
+    s.floor = s.version
+    s.log = []
+    let kept: Vec<VaultRef> = [VaultRef { path: real.clone(), mode: mode.clone(), name: desk.paths.base_of(real) }]
+    for v in s.settings.vaults {
+        if v.path != real && kept.len() < 12 { kept.push(v.clone()) }
+    }
+    s.settings.vaults = kept
+    s.settings.last = real
+    save_settings(s)
+}
+
+/// Remembers the vault list. A failure only means the next launch starts at the chooser, so it
+/// is reported to the terminal and otherwise ignored.
+priv fn save_settings(s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let tmp = "${s.config_path}.tmp"
+    let saved = try {
+        std.sys.Fs.make_dir_all(desk.paths.dir_of(s.config_path))?
+        std.sys.Fs.write(tmp, std.bytes.of_str(std.json.encode(s.settings)))?
+        std.sys.Fs.rename(tmp, s.config_path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !saved { std.sys.Stdio.eprintln("nosk: couldn't save ${s.config_path}") }
+}
+
+/// Folders inside `path`, for the folder picker. Hidden ones are left out.
+priv fn dirs(s: State, path: str) -> DirsOut needs { std.sys.Fs } {
+    let full = expand(s, path)
+    let parent = if full == "/" { "" } else { desk.paths.dir_of(full) }
+    let listed = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { .. } => return DirsOut { path: full, parent: if parent.len() == 0 { "/" } else { parent }, exists: false, git: false, dirs: [] }
+    }
+    let names: Vec<str> = []
+    for e in listed {
+        if e.kind is .Dir && !e.name.starts_with(".") { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => std.text.lower(a).cmp(std.text.lower(b)) }
+    let is_git = exists("${full}/.git")
+    let up = if parent.len() == 0 && full != "/" { "/" } else { parent }
+    DirsOut { path: full, parent: up, exists: true, git: is_git, dirs: names }
+}
+
+// ------------------------------------------------------------ the index
+
+priv fn file_out(s: State, e: desk.vault.Entry) -> FileOut needs { std.sys.Fs } {
+    let text: Option<str> = if desk.paths.has_text(e.kind) && e.size <= EAGER_TEXT {
+        try { Option.Some(std.text.from_utf8_lossy(desk.vault.read(s.root, e.path)?.view_of())) } catch {
+            desk.vault.Refused { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+    } else { .None }
+    FileOut { path: e.path.clone(), kind: e.kind.clone(), size: e.size, mtime: e.mtime, text }
+}
+
+priv fn bump(mut s: State, path: str) {
+    s.version += 1
+    s.log.push(Change { version: s.version, path: path.clone() })
+    if s.log.len() > LOG_MAX {
+        let keep = s.log.len() / 2
+        let start = s.log.len() - keep
+        let rest: Vec<Change> = []
+        for i in start..s.log.len() {
+            if s.log.get_view(i) is .Some(c) { rest.push(Change { version: c.version, path: c.path.clone() }) }
+        }
+        if s.log.get_view(start - 1) is .Some(dropped) { s.floor = dropped.version }
+        s.log = rest
+    }
+}
+
+/// Records a file this server just wrote.
+priv fn record(mut s: State, move e: desk.vault.Entry) {
+    let path = e.path.clone()
+    s.index.insert(path.clone(), move e)
+    bump(mut s, path)
+}
+
+priv fn forget(mut s: State, path: str) {
+    if s.index.remove(path) is .Some(_) { bump(mut s, path) }
+}
+
+/// Brings one path's index entry up to date with the disk.
+pub fn touch(mut s: State, path: str) needs { std.sys.Fs } {
+    if !desk.paths.is_tracked(path) { return }
+    match desk.vault.entry(s.root, path) {
+        .Some(e) => {
+            let same = match s.index.get_view(path) {
+                .Some(old) => old.size == e.size && old.mtime == e.mtime
+                .None => false
+            }
+            if !same { record(mut s, move e) }
+        }
+        .None => forget(mut s, path)
+    }
+}
+
+/// Compares the whole folder with the index (after the watcher lost events).
+pub fn reindex(mut s: State) needs { std.sys.Fs } {
+    let seen: Map<str, bool> = Map.new()
+    for e in desk.vault.scan(s.root) {
+        seen.insert(e.path.clone(), true)
+        let same = match s.index.get_view(e.path) {
+            .Some(old) => old.size == e.size && old.mtime == e.mtime
+            .None => false
+        }
+        if !same { record(mut s, e.clone()) }
+    }
+    let gone: Vec<str> = []
+    for p in s.index.keys_view() {
+        if !seen.contains_str(p) { gone.push(p.clone()) }
+    }
+    for p in gone { forget(mut s, p) }
+}
+
+/// What changed since `since`: current entries (with text) and removed paths.
+priv fn changes(s: State, since: u64) -> ChangesOut needs { std.sys.Fs } {
+    if since < s.floor { return ChangesOut { version: s.version, reset: true } }
+    let paths: Map<str, bool> = Map.new()
+    for c in s.log {
+        if c.version > since { paths.insert(c.path.clone(), true) }
+    }
+    let changed: Vec<FileOut> = []
+    let removed: Vec<str> = []
+    for p in paths.keys_view() {
+        match s.index.get_view(p) {
+            .Some(e) => changed.push(file_out(s, e))
+            .None => removed.push(p.clone())
+        }
+    }
+    ChangesOut { version: s.version, changed, removed }
+}
+
+// ------------------------------------------------------------ query strings
+
+priv fn decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// One `name=value` from a query string, decoded the way browsers encode forms and
+/// `URLSearchParams`: `+` is a space, then `%XX` escapes (a literal `+` arrives as `%2B`).
+pub fn query_value(q: str, name: str) -> Option<str> {
+    for pair in q.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if pair[0..eq] == name {
+            let raw = if eq < pair.len() { std.text.replace(pair[eq + 1..pair.len()].clone(), "+", " ") } else { "" }
+            return .Some(decode(raw))
+        }
+    }
+    .None
+}

@@ -1,0 +1,241 @@
+namespace nosk.vault
+
+// The device's copy of the vault, held by the core so queries (links, search, tags, backlinks,
+// the graph) never cross into JavaScript. The host mirrors every change into it with `set` and
+// `remove`. Each note is prepared once per edit (`Doc`); editing one note re-prepares only that
+// note, and its links are resolved again only when it changes or the set of paths does.
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Note
+    /// Images, PDFs, drawings: anything that isn't a note or config.
+    Other
+    /// `.obsidian/` settings.
+    Config
+}
+
+pub fn Kind.from_u32(k: u32) -> Kind {
+    match k {
+        0 => .Note
+        2 => .Config
+        _ => .Other
+    }
+}
+
+/// One file: its path, kind and (for notes and config) text.
+pub struct File {
+    pub path: str
+    pub kind: Kind
+    pub text: str = ""
+}
+
+/// A note prepared for queries: lowercased name, path and body, its tags and its links.
+pub struct Doc {
+    pub path: str
+    pub name: str
+    pub lower_name: str
+    pub lower_path: str
+    /// The note without its frontmatter.
+    pub body: str
+    pub lower_body: str
+    pub tags: Vec<str>
+    /// Every link in the body, in order.
+    pub links: Vec<nosk.links.Outgoing>
+    /// Where each of `links` goes: a vault path, or "" when it names no file (after
+    /// `ready_links`).
+    pub targets: Vec<str> = []
+    /// The `paths_gen` that `targets` was resolved against (0: never).
+    pub resolved_for: u64 = 0
+}
+
+/// `text` (the note at `path`) prepared for queries.
+pub fn Doc.from_note(path: str, text: str) -> Doc {
+    let split = nosk.note.split_frontmatter(text)
+    let name = nosk.links.display_name(path)
+    let tags: Vec<str> = []
+    for t in nosk.note.note_tags(text) { tags.push(std.text.lower(t)) }
+    Doc {
+        path: path.clone(),
+        lower_name: std.text.lower(name),
+        name,
+        lower_path: std.text.lower(path),
+        lower_body: std.text.lower(split.body),
+        links: nosk.links.outgoing_links(split.body),
+        body: split.body,
+        tags,
+    }
+}
+
+pub struct Vault {
+    /// Sorted by path, like the host's store.
+    priv files: Vec<File> = []
+    priv links_idx: nosk.links.LinkIndex
+    priv links_dirty: bool = true
+    /// Counts changes to the set of paths, which can change where any link goes.
+    priv paths_gen: u64 = 1
+    /// One per note, sorted by path.
+    priv docs_list: Vec<Doc> = []
+    /// Every doc needs building (after `load`); otherwise `set` and `remove` keep them current.
+    priv docs_dirty: bool = true
+}
+
+pub fn Vault.new() -> Vault { Vault { links_idx: nosk.links.LinkIndex.new([]) } }
+
+pub fn Vault.len(v: Vault) -> u64 { v.files.len() }
+
+/// Index of `path`, or where it would go.
+priv fn Vault.search(v: Vault, path: str) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = v.files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match v.files[mid].path.cmp(path) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+/// Index of the doc for `path`, or where it would go.
+priv fn Vault.search_docs(v: Vault, path: str) -> (bool, u64) {
+    let lo: u64 = 0
+    let hi = v.docs_list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match v.docs_list[mid].path.cmp(path) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+priv fn Vault.paths_changed(mut v: Vault) {
+    v.links_dirty = true
+    v.paths_gen += 1
+}
+
+/// Put `doc` (or, for `.None`, nothing) where the doc for `path` goes.
+priv fn Vault.put_doc(mut v: Vault, path: str, move doc: Option<Doc>) {
+    if v.docs_dirty { return }
+    let (found, at) = v.search_docs(path)
+    match move doc {
+        .Some(d) => {
+            if found {
+                v.docs_list[at] = d
+            } else {
+                let _ = v.docs_list.insert(at, d) ?? ()
+            }
+        }
+        .None => {
+            if found { let _ = v.docs_list.remove(at) ?? Doc.from_note("", "") }
+        }
+    }
+}
+
+/// Add or replace a file.
+pub fn Vault.set(mut v: Vault, move path: str, kind: Kind, move text: str) {
+    let doc: Option<Doc> = if kind == .Note && !v.docs_dirty { .Some(Doc.from_note(path, text)) } else { .None }
+    v.put_doc(path, move doc)
+    let (found, at) = v.search(path)
+    if found {
+        v.files[at] = File { path, kind, text }
+    } else {
+        let _ = v.files.insert(at, File { path, kind, text }) ?? ()
+        v.paths_changed()
+    }
+}
+
+/// Forget a file; false if there was none.
+pub fn Vault.remove(mut v: Vault, path: str) -> bool {
+    let (found, at) = v.search(path)
+    if !found { return false }
+    let _ = v.files.remove(at) ?? File { path: "", kind: .Other }
+    v.put_doc(path, .None)
+    v.paths_changed()
+    true
+}
+
+pub fn Vault.clear(mut v: Vault) {
+    v.files.clear()
+    v.docs_list.clear()
+    v.docs_dirty = false
+    v.paths_changed()
+}
+
+/// The text of `path`, if the vault has it.
+pub fn Vault.text(v: Vault, path: str) -> Option<str> {
+    let (found, at) = v.search(path)
+    if found { .Some(v.files[at].text.clone()) } else { .None }
+}
+
+/// Every file, sorted by path.
+pub fn Vault.files(v: Vault) -> view Vec<File> { v.files }
+
+/// Every path, sorted.
+pub fn Vault.paths(v: Vault) -> Vec<str> {
+    let out = Vec.with_capacity<str>(v.files.len())
+    for f in v.files { out.push(f.path.clone()) }
+    out
+}
+
+/// Replace everything with `files` (any order).
+pub fn Vault.load(mut v: Vault, move files: Vec<File>) {
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    v.files = files
+    v.docs_dirty = true
+    v.paths_changed()
+}
+
+/// Build the link index and search docs if a change made them stale. Every query calls this
+/// first; `links` and `docs` then read them.
+pub fn Vault.ready(mut v: Vault) {
+    if v.links_dirty {
+        v.links_idx = nosk.links.LinkIndex.new(v.paths())
+        v.links_dirty = false
+    }
+    if v.docs_dirty {
+        let docs: Vec<Doc> = []
+        for f in v.files {
+            if f.kind == .Note { docs.push(Doc.from_note(f.path, f.text)) }
+        }
+        v.docs_list = docs
+        v.docs_dirty = false
+    }
+}
+
+/// `ready`, and every doc's `targets` resolved against the current paths. Only notes that
+/// changed, or every note after the set of paths changed, are resolved again.
+pub fn Vault.ready_links(mut v: Vault) {
+    v.ready()
+    let generation = v.paths_gen
+    let docs = std.mem.take(mut v.docs_list)
+    for d in mut docs {
+        if d.resolved_for == generation { continue }
+        d.targets = resolve_doc(v.links_idx, d)
+        d.resolved_for = generation
+    }
+    v.docs_list = docs
+}
+
+/// Where each of `d`'s links goes ("" for none).
+priv fn resolve_doc(idx: nosk.links.LinkIndex, d: Doc) -> Vec<str> {
+    let targets = Vec.with_capacity<str>(d.links.len())
+    for link in d.links {
+        let hit = match link.kind {
+            .Wiki => idx.resolve_wikilink(link.target, d.path)
+            .Href => idx.resolve_href(link.target, d.path)
+        }
+        targets.push(hit ?? "")
+    }
+    targets
+}
+
+/// The link index over every path (after `ready`).
+pub fn Vault.links(v: Vault) -> view nosk.links.LinkIndex { v.links_idx }
+
+/// Every note, prepared for search (after `ready`).
+pub fn Vault.docs(v: Vault) -> view Vec<Doc> { v.docs_list }

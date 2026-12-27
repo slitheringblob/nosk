@@ -1,0 +1,77 @@
+// Opening the app window. nosk runs in a Chromium-family browser's app mode (its own window, no
+// tabs or address bar) with a separate profile, so it gets its own taskbar icon and nothing in
+// the user's everyday browser (extensions, tabs) slows it down. Without one, the default
+// browser opens it in a tab.
+namespace desk.browser
+
+priv const NAMES: [str; 10] = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "microsoft-edge-stable", "microsoft-edge", "brave-browser", "vivaldi-stable", "vivaldi", "opera"]
+
+/// Windows browsers reachable from WSL, used when Linux has none.
+priv const WINDOWS: [str; 3] = [
+    "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe",
+    "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+]
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    try { let st = std.sys.Fs.stat(path)?; st.kind is .File || st.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+/// The first of `names` on `PATH`.
+pub fn which(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = std.os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/snap/bin"
+    for name in names {
+        for dir in path.split(":") {
+            if dir.len() == 0 { continue }
+            let full = "${dir}/${name}"
+            if present(full) { return full }
+        }
+    }
+    ""
+}
+
+/// The command line that opens `url`: a browser in app mode when there is one.
+pub fn command(url: str, data_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let chosen = std.os.env("NOSK_BROWSER") ?? ""
+    let names: Vec<str> = []
+    for n in NAMES { names.push(n.clone()) }
+    let exe = if chosen.len() > 0 { if chosen.starts_with("/") { chosen } else { which([chosen]) } } else { which(names) }
+    if exe.len() > 0 {
+        // Snap browsers can't write to hidden folders in the home folder.
+        let profile = if exe.starts_with("/snap/") { "${std.os.env("HOME") ?? ""}/snap/${desk.paths.base_of(exe)}/common/nosk" } else { "${data_dir}/browser" }
+        return [exe, "--app=${url}", "--user-data-dir=${profile}", "--class=nosk", "--no-first-run", "--no-default-browser-check"]
+    }
+    if in_wsl() {
+        for w in WINDOWS {
+            if present(w) { return [w.clone(), "--app=${url}"] }
+        }
+    }
+    let opener = which(["xdg-open", "wslview", "gio"])
+    if opener.ends_with("/gio") { return [opener, "open", url.clone()] }
+    if opener.len() > 0 { return [opener, url.clone()] }
+    []
+}
+
+pub fn in_wsl() -> bool needs { std.sys.Fs, std.sys.Env } {
+    (std.os.env("WSL_DISTRO_NAME") ?? "").len() > 0 || present("/proc/sys/fs/binfmt_misc/WSLInterop")
+}
+
+/// Starts the window and lets it outlive this process. Returns false when nothing could open it.
+pub fn open(url: str, data_dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let argv = command(url, data_dir)
+    if argv.len() == 0 { return false }
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv.get(i) ?? "") }
+    let cmd = std.sys.Command { args, ..std.sys.command(argv.get(0) ?? "") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => return false }
+    match move child.detach() {
+        .Ok(_) => true
+        .Err { error: failed } => {
+            // Only on Windows; wait for the child rather than leak it.
+            let std.sys.IoDetachError { child: left, error: _ } = move failed
+            let _ = try { std.sys.IoChild.wait(move left)? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            false
+        }
+    }
+}

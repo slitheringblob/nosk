@@ -6,6 +6,7 @@ import { highlightCode, renderMath } from '../markdown.js';
 import { escapeHTML } from '../utils.js';
 import { isExcalidrawFile, isExcalidrawPath, renderExcalidrawSvg } from './excalidraw.js';
 import { displayName, parseLinkTarget } from './links.js';
+import { hydratePdfEmbed } from './pdf-embed.js';
 import { kindOf } from './sync.js';
 /** Hash route of a vault file, optionally scrolled to a heading or block. */
 export function noteHref(path, fragment) {
@@ -142,6 +143,12 @@ function wikilinkHTML({ embed, raw }) {
     }
     if (embed && kind === 'note') {
         return `<div class="note-embed" data-embed="${path}" data-fragment="${escapeHTML(fragment || '')}"></div>`;
+    }
+    // ![[paper.pdf#page=3]] shows that page; a whole PDF stays a link.
+    if (embed && kind === 'pdf' && /(?:^|&)page=\d/.test(fragment || '')) {
+        const { width } = parseImageAlias(alias);
+        const dims = width ? ` data-width="${width}"` : '';
+        return `<div class="pdf-embed" data-pdf="${path}" data-fragment="${escapeHTML(fragment || '')}"${dims}></div>`;
     }
     const href = escapeHTML(noteHref(resolved, fragment));
     const text = embed ? `⧉ ${escapeHTML(alias || displayName(resolved))}` : label;
@@ -388,10 +395,14 @@ function upgradeCallouts(root) {
     for (const quote of [...root.querySelectorAll('blockquote')]) {
         const first = quote.firstElementChild;
         const lead = first?.tagName === 'P' ? first.firstChild : null;
-        const match = lead?.nodeType === Node.TEXT_NODE ? lead.textContent.match(/^\[!([\w-]+)\]([+-]?)[ \t]*/) : null;
+        // [!type], [!type|metadata] (Obsidian passes the metadata on to CSS), then + or - to fold.
+        const match =
+            lead?.nodeType === Node.TEXT_NODE
+                ? lead.textContent.match(/^\[!([\w-]+)(?:\|([^\]]*))?\]([+-]?)[ \t]*/)
+                : null;
         if (!match) continue;
         const type = match[1].toLowerCase();
-        const fold = match[2];
+        const fold = match[3];
         lead.textContent = lead.textContent.slice(match[0].length);
         const title = document.createElement(fold ? 'summary' : 'div');
         title.className = 'callout__title';
@@ -405,6 +416,7 @@ function upgradeCallouts(root) {
         const box = document.createElement(fold ? 'details' : 'div');
         box.className = 'callout';
         box.dataset.callout = type;
+        if (match[2]?.trim()) box.dataset.calloutMetadata = match[2].trim();
         box.dataset.color = CALLOUT_COLORS[type] || 'blue';
         if (fold === '+') box.open = true;
         const content = document.createElement('div');
@@ -528,6 +540,9 @@ export async function hydrate(root, { path, links, sync, depth = 0, excalidrawRu
     root.querySelectorAll('.excalidraw-embed[data-excalidraw]').forEach((box) => {
         hydrateExcalidrawBox(box, box.dataset.excalidraw);
     });
+
+    // ![[paper.pdf#page=3]]: drawn when it scrolls into view, so the note doesn't wait for it.
+    root.querySelectorAll('.pdf-embed[data-pdf]').forEach((box) => hydratePdfEmbed(box, { sync, noteHref }));
 
     root.querySelectorAll('.note-embed[data-embed]').forEach((box) => {
         const target = box.dataset.embed;

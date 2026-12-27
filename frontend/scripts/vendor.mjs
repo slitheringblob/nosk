@@ -1,9 +1,9 @@
 // Copies the browser builds of third-party libraries from node_modules into lib/.
 // lib/ is committed so the app runs from any static file server without npm.
-import { cpSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build, transform } from 'esbuild';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const modules = join(root, 'node_modules');
 const lib = join(root, 'lib');
@@ -81,4 +81,30 @@ for (const family of readdirSync(excalidrawFontsSrc)) {
     cpSync(join(excalidrawFontsSrc, family), join(excalidrawFontsDst, family), { recursive: true });
 }
 
-console.log(`Vendored ${files.length} entries + Excalidraw ESM bundle into lib/`);
+// pdf.js (js/vault/pdf-view.js): the library, its worker, and the viewer component (continuous
+// scrolling, text layer, find). The "legacy" build, which also runs on older Safari and Chrome
+// (phones); the viewer ships unminified, so it's minified here. CMaps, the standard fonts, ICC
+// profiles and the wasm image decoders are only fetched by PDFs that need them.
+const pdfjsSrc = join(modules, 'pdfjs-dist');
+const pdfjsDst = join(lib, 'pdfjs');
+mkdirSync(pdfjsDst, { recursive: true });
+for (const name of ['legacy/build/pdf.min.mjs', 'legacy/build/pdf.worker.min.mjs', 'LICENSE']) {
+    cpSync(join(pdfjsSrc, name), join(pdfjsDst, name.split('/').pop()));
+}
+for (const dir of ['cmaps', 'standard_fonts', 'iccs', 'legacy/web/images']) {
+    cpSync(join(pdfjsSrc, dir), join(pdfjsDst, dir.split('/').pop()), { recursive: true });
+}
+// The wasm decoders (JPEG 2000, JBIG2, colour profiles) and their licences; the no-wasm
+// fallbacks and QuickJS (PDF scripting, which nosk leaves off) stay out.
+mkdirSync(join(pdfjsDst, 'wasm'), { recursive: true });
+for (const name of readdirSync(join(pdfjsSrc, 'wasm'))) {
+    if (name.startsWith('quickjs') || name.includes('QUICKJS') || name.endsWith('.js')) continue;
+    cpSync(join(pdfjsSrc, 'wasm', name), join(pdfjsDst, 'wasm', name));
+}
+const minified = async (path, loader) =>
+    (await transform(readFileSync(join(pdfjsSrc, path), 'utf8'), { loader, minify: true, legalComments: 'inline' }))
+        .code;
+writeFileSync(join(pdfjsDst, 'pdf_viewer.min.mjs'), await minified('legacy/web/pdf_viewer.mjs', 'js'));
+writeFileSync(join(pdfjsDst, 'pdf_viewer.css'), await minified('legacy/web/pdf_viewer.css', 'css'));
+
+console.log(`Vendored ${files.length} entries + Excalidraw ESM bundle + pdf.js into lib/`);

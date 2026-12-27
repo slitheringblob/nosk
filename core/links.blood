@@ -1,0 +1,273 @@
+namespace nosk.links
+
+// Resolving links the way Obsidian does: [[Name]] finds a note by file name anywhere in the
+// vault (case-insensitive), [[Folder/Name]] matches the end of a path, and ordinary markdown
+// links are relative to the note they're in. Ties go to the closest file, then the shortest path.
+
+/// Folder part of a vault path, "" at the root.
+pub fn dir_of(path: str) -> str {
+    if std.bytes.rfind_byte(path, '/') is .Some(at) { path[..at].clone() } else { "" }
+}
+
+/// File name part of a vault path.
+pub fn base_of(path: str) -> str {
+    if std.bytes.rfind_byte(path, '/') is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+}
+
+/// True when `name` ends in ".md", in any case.
+pub fn is_md(name: str) -> bool {
+    let n = name.len()
+    n >= 3 && name.byte(n - 3) == '.' && std.text.ascii_lower(name.byte(n - 2)) == 'm'
+        && std.text.ascii_lower(name.byte(n - 1)) == 'd'
+}
+
+/// `name` without a trailing ".md" (any case).
+pub fn strip_md(name: str) -> str {
+    if is_md(name) { name[..name.len() - 3].clone() } else { name.clone() }
+}
+
+/// Display name of a file: notes without ".md", everything else with its extension.
+pub fn display_name(path: str) -> str {
+    strip_md(base_of(path))
+}
+
+/// A wikilink split into "Note#Heading|Alias".
+@derive(Eq, Show)
+pub struct LinkTarget {
+    pub target: str
+    pub fragment: Option<str> = .None
+    pub alias: Option<str> = .None
+}
+
+/// Split "Note#Heading|Alias" into its parts.
+pub fn parse_link_target(raw: str) -> LinkTarget {
+    let target = raw.clone()
+    let alias: Option<str> = .None
+    if std.bytes.find_byte_opt(target, '|') is .Some(bar) {
+        alias = .Some(target[bar + 1..].trim())
+        target = target[..bar].clone()
+    }
+    let fragment: Option<str> = .None
+    if std.bytes.find_byte_opt(target, '#') is .Some(hash) {
+        fragment = .Some(target[hash + 1..].trim())
+        target = target[..hash].clone()
+    }
+    LinkTarget { target: target.trim(), fragment, alias }
+}
+
+/// "a/./b/../c" -> "a/c"; empty segments are dropped.
+pub fn normalize(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            let _ = parts.pop() ?? ""
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+/// Percent-decoded `value`, or `value` itself when it isn't valid percent-encoding.
+pub fn safe_decode(value: str) -> str {
+    let out = ""
+    let ok = try { std.enc.push_percent_decode(mut out, value)? }
+    if ok.is_ok() { out } else { value.clone() }
+}
+
+/// True for "https:", "mailto:" and other URL schemes.
+pub fn has_scheme(href: str) -> bool {
+    if href.is_empty() || !std.text.is_ascii_alpha(href.byte(0)) { return false }
+    for i in 1..href.len() {
+        let c = href.byte(i)
+        if c == ':' { return true }
+        if !(std.text.is_ascii_alnum(c) || c == '+' || c == '.' || c == '-') { return false }
+    }
+    false
+}
+
+/// Every path in the vault, indexed for link lookups.
+pub struct LinkIndex {
+    pub paths: Vec<str>
+    priv exact: Map<str, str>
+    priv by_name: Map<str, Vec<str>>
+}
+
+pub fn LinkIndex.new(paths: Vec<str>) -> LinkIndex {
+    let exact: Map<str, str> = Map.new()
+    let by_name: Map<str, Vec<str>> = Map.new()
+    for path in paths {
+        exact.insert(std.text.lower(path), path.clone())
+        let base = std.text.lower(base_of(path))
+        let bare = strip_md(base)
+        if bare != base { by_name.push_entry(bare, path.clone()) }
+        by_name.push_entry(base, path.clone())
+    }
+    LinkIndex { paths: paths.clone(), exact, by_name }
+}
+
+/// The candidate closest to `from_path`: same folder first, then fewest folders, then shortest.
+priv fn pick(candidates: Vec<str>, from_path: str) -> Option<str> {
+    if candidates.is_empty() { return .None }
+    let here = dir_of(from_path)
+    let best: u64 = 0
+    for i in 1..candidates.len() {
+        if closer(candidates[i], candidates[best], here) { best = i }
+    }
+    .Some(candidates[best].clone())
+}
+
+priv fn closer(a: str, b: str, here: str) -> bool {
+    let near_a = dir_of(a) == here
+    let near_b = dir_of(b) == here
+    if near_a != near_b { return near_a }
+    let depth_a = std.text.count(a, "/")
+    let depth_b = std.text.count(b, "/")
+    if depth_a != depth_b { return depth_a < depth_b }
+    a.len() < b.len()
+}
+
+/// The vault path spelled `path` (any case, ".md" optional).
+pub fn LinkIndex.lookup(idx: LinkIndex, path: str) -> Option<str> {
+    let key = std.text.lower(path)
+    if idx.exact.get_view(key) is .Some(hit) { return .Some(hit.to_owned()) }
+    key.push(".md")
+    if idx.exact.get_view(key) is .Some(hit) { return .Some(hit.to_owned()) }
+    .None
+}
+
+/// Wikilink target ([[...]], without #fragment or |alias) to a vault path.
+pub fn LinkIndex.resolve_wikilink(idx: LinkIndex, target: str, from_path: str) -> Option<str> {
+    let trimmed = target.trim()
+    let lead: u64 = 0
+    while lead < trimmed.len() && trimmed.byte(lead) == '/' { lead += 1 }
+    let name = trimmed[lead..].clone()
+    if name.is_empty() {
+        return if from_path.is_empty() { .None } else { .Some(from_path.clone()) }
+    }
+    let lower = std.text.lower(name)
+    if !name.contains("/") {
+        if idx.by_name.get_view(lower) is .Some(hits) { return pick(hits.to_owned(), from_path) }
+        return .None
+    }
+    if idx.lookup(normalize(name)) is .Some(direct) { return .Some(direct) }
+    // A path ending in "/folder/name" or "/folder/name.md" is called "name" or "name.md", so only
+    // the files with that name need checking (in vault order, like a scan of every path).
+    let suffix = "/$lower"
+    let suffix_md = "$suffix.md"
+    let hits: Vec<str> = []
+    if idx.by_name.get_view(base_of(lower)) is .Some(named) {
+        for p in named {
+            let lp = std.text.lower(p)
+            if lp.ends_with(suffix) || lp.ends_with(suffix_md) { hits.push(p.clone()) }
+        }
+    }
+    pick(hits, from_path)
+}
+
+/// Markdown link href ([text](href)) to a vault path; `.None` for external links.
+pub fn LinkIndex.resolve_href(idx: LinkIndex, href: str, from_path: str) -> Option<str> {
+    if href.is_empty() || has_scheme(href) || href.starts_with("#") { return .None }
+    let raw = if std.bytes.find_byte_opt(href, '#') is .Some(h) { href[..h].clone() } else { href.clone() }
+    let path = safe_decode(raw)
+    if path.is_empty() { return .None }
+    if path.starts_with("/") { return idx.lookup(normalize(path)) }
+    let here = dir_of(from_path)
+    if idx.lookup(normalize("$here/$path")) is .Some(hit) { return .Some(hit) }
+    if idx.lookup(normalize(path)) is .Some(hit) { return .Some(hit) }
+    idx.resolve_wikilink(path, from_path)
+}
+
+/// Like `resolve_wikilink` / `resolve_href`, but a link with a folder in it only counts when it
+/// names the file exactly (no matching on the end of a path). Decides if a link needs fixing.
+pub fn LinkIndex.resolve_strict(idx: LinkIndex, target: str, from_path: str, markdown: bool) -> Option<str> {
+    let raw = if markdown { safe_decode(target) } else { target.trim() }
+    if !raw.contains("/") {
+        return if markdown { idx.resolve_href(target, from_path) } else { idx.resolve_wikilink(raw, from_path) }
+    }
+    if !markdown || raw.starts_with("/") { return idx.lookup(normalize(raw)) }
+    let here = dir_of(from_path)
+    if idx.lookup(normalize("$here/$raw")) is .Some(hit) { return .Some(hit) }
+    // "Folder/Note.md" may be vault-absolute (an Obsidian setting); "../Note.md" never is.
+    if raw.starts_with(".") { return .None }
+    idx.lookup(normalize(raw))
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    Wiki
+    Href
+}
+
+/// One link a note mentions.
+@derive(Eq, Show)
+pub struct Outgoing {
+    pub kind: LinkKind
+    pub target: str
+}
+
+/// Every link target a note mentions: [[wikilinks]], ![[embeds]] and markdown links, outside
+/// fenced code.
+pub fn outgoing_links(text: str) -> Vec<Outgoing> {
+    let source = strip_fenced(text)
+    let out: Vec<Outgoing> = []
+    // [[wikilinks]] and ![[embeds]]
+    let i: u64 = 0
+    let n = source.len()
+    while i + 1 < n {
+        if source.byte(i) == '[' && source.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < n && source.byte(j) != ']' && source.byte(j) != '\n' { j += 1 }
+            if j > i + 2 && j + 1 < n && source.byte(j) == ']' && source.byte(j + 1) == ']' {
+                out.push(Outgoing { kind: .Wiki, target: parse_link_target(source[i + 2..j]).target })
+                i = j + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    // ](href) or ](href "title")
+    i = 0
+    while i + 1 < n {
+        if source.byte(i) == ']' && source.byte(i + 1) == '(' {
+            let j = i + 2
+            while j < n && source.byte(j) != ')' && !std.text.is_ascii_space(source.byte(j)) { j += 1 }
+            if j > i + 2 && link_tail_ok(source, j) {
+                out.push(Outgoing { kind: .Href, target: source[i + 2..j].clone() })
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// After an href ending at `j`: ")" directly, or whitespace, a "title" and ")".
+priv fn link_tail_ok(s: str, j: u64) -> bool {
+    let n = s.len()
+    if j < n && s.byte(j) == ')' { return true }
+    let k = j
+    while k < n && std.text.is_ascii_space(s.byte(k)) { k += 1 }
+    if k == j || k >= n || s.byte(k) != '"' { return false }
+    k += 1
+    while k < n && s.byte(k) != '"' { k += 1 }
+    k + 1 < n && s.byte(k + 1) == ')'
+}
+
+/// `text` with every ```fenced``` span removed (like /```[\s\S]*?```/g).
+pub fn strip_fenced(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("```", at) catch { NotFound => text.len() }
+        if open == text.len() { break }
+        let close = text.find_from("```", open + 3) catch { NotFound => text.len() }
+        if close == text.len() { break }
+        out.push(text[at..open])
+        at = close + 3
+    }
+    out.push(text[at..])
+    out
+}

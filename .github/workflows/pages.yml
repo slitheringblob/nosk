@@ -37,12 +37,7 @@ jobs:
           npm test
 
       - name: Collect site files
-        run: |
-          mkdir -p _site/js
-          cp -r frontend/index.html frontend/sw.js frontend/manifest.webmanifest frontend/assets frontend/css frontend/lib _site/
-          cp frontend/js/theme-boot.js frontend/js/markdown.js frontend/js/sanitize.js frontend/js/sidebar-layout.js \
-             frontend/js/theme.js frontend/js/ui.js frontend/js/utils.js _site/js/
-          cp -r frontend/js/vault _site/js/vault
+        run: frontend/scripts/collect-site.sh _site
 
       - uses: actions/configure-pages@v6
 

@@ -1,0 +1,43 @@
+namespace nosk.daily
+
+priv fn nov21() -> Date { Date { year: 2026, month: 11, day: 21, weekday: 6, hour: 9, minute: 5 } }
+
+test "formats moment-style patterns" {
+    assert format_date(nov21(), "YYYY-MM-DD") == "2026-11-21"
+    assert format_date(nov21(), "MMM-YY/DMMMYY") == "Nov-26/21Nov26"
+    let jan5 = Date { year: 2026, month: 1, day: 5, weekday: 1 }
+    assert format_date(jan5, "DD-MM-YYYY dddd [week]") == "05-01-2026 Monday week"
+    assert format_date(jan5, "MMMM D, ddd") == "January 5, Mon"
+}
+
+test "matches existing files against a pattern" {
+    assert matches_pattern("MMM-YY/DMMMYY", "Nov-25/12Nov25")
+    assert !matches_pattern("MMM-YY/DMMMYY", "Jan-24/Jan Retro")
+    assert matches_pattern("YYYY-MM-DD", "2026-11-21")
+    assert matches_pattern("YYYY-MM-DD", "2026-11-21") && !matches_pattern("YYYY-MM-DD", "2026-11-21x")
+    assert matches_pattern("MD", "123")
+    assert matches_pattern("dddd", "saturday")
+}
+
+test "trusts the files over Obsidian settings when they disagree" {
+    let paths: Vec<str> = [
+        "Worklog/Nov-25/11Nov25.md", "Worklog/Nov-25/12Nov25.md", "Worklog/Jan-24/9Jan24.md",
+        "Worklog/Jan-24/Jan Retro.md", "Other.md",
+    ]
+    let daily = detect(paths, Config { folder: "Worklog", format: "DD-MM-YYYY" })
+    assert daily == Daily { folder: "Worklog", format: "MMM-YY/DMMMYY", template: "" }
+    assert daily_path(nov21(), daily.folder, daily.format) == "Worklog/Nov-26/21Nov26.md"
+}
+
+test "falls back to settings, then ISO dates" {
+    let d = detect([], Config { folder: "/Journal/", format: "DD-MM-YYYY", template: "Templates/Day" })
+    assert d == Daily { folder: "Journal", format: "DD-MM-YYYY", template: "Templates/Day" }
+    let iso = detect([], Config {})
+    assert daily_path(nov21(), iso.folder, iso.format) == "2026-11-21.md"
+}
+
+test "fills Obsidian template variables" {
+    let out = apply_template("# {{title}}\n{{date}} · {{date:dddd}} · {{time}}", nov21(), "Day", "")
+    assert out == "# Day\n2026-11-21 · Saturday · 09:05"
+    assert apply_template("{{ DATE:YYYY }} {{date : x}} {{time:HH}} {{nope}} {{", nov21(), "T", "") == "2026 {{date : x}} HH {{nope}} {{"
+}

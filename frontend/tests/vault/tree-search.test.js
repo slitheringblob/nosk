@@ -1,7 +1,6 @@
 import * as markedLib from 'marked';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { folderHref, parseRepo, parseRoute } from '../../js/vault/app.js';
-import { LinkIndex, outgoingLinks } from '../../js/vault/links.js';
 import { VaultSearch } from '../../js/vault/search.js';
 import { VaultTree, buildTree } from '../../js/vault/tree.js';
 
@@ -102,8 +101,7 @@ describe('VaultSearch', () => {
     });
 
     it('lists backlinks from wikilinks and markdown links', async () => {
-        const links = new LinkIndex(files.map((f) => f.path));
-        const hits = await search.backlinks('Projects/Plan.md', links, outgoingLinks);
+        const hits = await search.backlinks('Projects/Plan.md');
         expect(hits.map((h) => h.path)).toEqual(['Home.md', 'Projects/Ideas/idea 2.md']);
     });
 });

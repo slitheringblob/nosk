@@ -1,0 +1,144 @@
+// Vault paths: what nosk tracks, what kind of file each is, and the one check every path from
+// the page goes through before it touches the disk. Mirrors kindOf/isTracked in
+// frontend/js/vault/sync.js, so the desktop app and the browser see the same vault.
+namespace desk.paths
+
+/// Obsidian settings nosk reads. The rest of `.obsidian` is ignored.
+pub const CONFIG_FILES: [str; 3] = [".obsidian/app.json", ".obsidian/daily-notes.json", ".obsidian/templates.json"]
+
+/// Where deleted files go, like Obsidian's "Move to Obsidian trash".
+pub const TRASH: str = ".trash"
+
+pub fn is_config(path: str) -> bool {
+    for c in CONFIG_FILES {
+        if path == c { return true }
+    }
+    false
+}
+
+/// The lowercase extension of the last segment, or "" (dotfiles have none).
+pub fn ext_of(path: str) -> str {
+    let name = base_of(path)
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { return "" }
+    name[dot + 1..name.len()].lower()
+}
+
+/// The last segment of a path.
+pub fn base_of(path: str) -> str {
+    let i = path.rfind("/") ?? path.len()
+    if i == path.len() { return path.clone() }
+    path[i + 1..path.len()].clone()
+}
+
+/// Everything before the last "/" ("" for a top-level file).
+pub fn dir_of(path: str) -> str {
+    let i = path.rfind("/") ?? path.len()
+    if i == path.len() { return "" }
+    path[0..i].clone()
+}
+
+/// note | text | image | pdf | config | file, as in sync.js.
+pub fn kind_of(path: str) -> str {
+    if is_config(path) { return "config" }
+    let ext = ext_of(path)
+    if ext == "md" || ext == "markdown" { return "note" }
+    if is_text_ext(ext) { return "text" }
+    if image_type(ext) != "" { return "image" }
+    if ext == "pdf" { return "pdf" }
+    "file"
+}
+
+/// Whether the page gets this file's text with the listing (notes, text, settings).
+pub fn has_text(kind: str) -> bool {
+    kind == "note" || kind == "text" || kind == "config"
+}
+
+priv fn is_text_ext(ext: str) -> bool {
+    let names: [str; 15] = ["txt", "json", "canvas", "base", "excalidraw", "csv", "tsv", "yml", "yaml", "css", "js", "html", "xml", "drawio", "log"]
+    for n in names {
+        if ext == n { return true }
+    }
+    false
+}
+
+priv fn image_type(ext: str) -> str {
+    match ext {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "bmp" => "image/bmp"
+        "svg" => "image/svg+xml"
+        _ => ""
+    }
+}
+
+/// The Content-Type for a vault file or an app file.
+pub fn mime_of(path: str) -> str {
+    let ext = ext_of(path)
+    let image = image_type(ext)
+    if image != "" { return image }
+    match ext {
+        "pdf" => "application/pdf"
+        "md" | "markdown" | "txt" | "csv" | "tsv" | "yml" | "yaml" | "log" | "canvas" | "base" | "excalidraw" | "drawio" => "text/plain; charset=utf-8"
+        "html" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "json" | "webmanifest" => "application/json"
+        "wasm" => "application/wasm"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        "ttf" => "font/ttf"
+        "ico" => "image/x-icon"
+        "xml" => "application/xml"
+        _ => "application/octet-stream"
+    }
+}
+
+/// Hidden paths (.obsidian, .git, .trash, editor swap files) are skipped, apart from the
+/// settings nosk reads.
+pub fn is_tracked(path: str) -> bool {
+    if is_config(path) { return true }
+    for part in path.split("/") {
+        if part.starts_with(".") { return false }
+    }
+    true
+}
+
+/// A vault-relative path from the page, checked: no leading "/", no empty, "." or ".."
+/// segments, no backslashes or control characters. `.None` refuses it. Every path the API
+/// reads or writes goes through here, so nothing outside the vault folder is reachable.
+pub fn clean(path: str) -> Option<str> {
+    if path.len() == 0 || path.len() > 4096 { return .None }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == 0x5cu8 { return .None }
+    }
+    for part in path.split("/") {
+        if part.len() == 0 || part == "." || part == ".." { return .None }
+        if part.len() > 255 { return .None }
+    }
+    .Some(path.clone())
+}
+
+/// `root` joined with a cleaned vault path.
+pub fn join(root: str, rel: str) -> str {
+    let out = root.clone()
+    if !out.ends_with("/") { out.push("/") }
+    out.push(rel)
+    out
+}
+
+/// "Folder/Note (conflict 2026-11-21 14.05).md" next to the original, as in sync.js.
+pub fn conflict_path(path: str, stamp: str) -> str {
+    let dir = dir_of(path)
+    let name = base_of(path)
+    let dot = name.rfind(".") ?? 0
+    let stem = if dot > 0 { name[0..dot].clone() } else { name.clone() }
+    let ext = if dot > 0 { name[dot..name.len()].clone() } else { "" }
+    let out = if dir.len() > 0 { "${dir}/" } else { "" }
+    out.push("${stem} (conflict ${stamp})${ext}")
+    out
+}

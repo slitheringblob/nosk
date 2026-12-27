@@ -1,0 +1,571 @@
+namespace nosk.highlight
+
+// Markdown highlighting for the editor. The editor is a plain textarea with transparent text over
+// a copy of the same text drawn in colour, so the output must contain every character of the
+// input exactly once, in order: only <span> wrappers are added and & < > are escaped. Anything
+// that would change a character's width (font size, padding) is off limits; colour, weight and
+// backgrounds are fine because the font is monospaced in every weight.
+//
+// This is a hand-written scanner with the same results as the regexes the JS version used.
+
+priv fn esc(mut out: str, s: str) { nosk.text.push_escaped_text(mut out, s) }
+
+priv fn open(mut out: str, cls: str) {
+    out.push("<span class=\"")
+    out.push(cls)
+    out.push("\">")
+}
+
+priv fn close(mut out: str) { out.push("</span>") }
+
+/// `<span class="cls">escaped s</span>`
+priv fn span_esc(mut out: str, cls: str, s: str) {
+    open(mut out, cls)
+    esc(mut out, s)
+    close(mut out)
+}
+
+/// `<span class="cls">s</span>` for text that needs no escaping (markers, whitespace).
+priv fn span_raw(mut out: str, cls: str, s: str) {
+    open(mut out, cls)
+    out.push(s)
+    close(mut out)
+}
+
+/// `<span class="cls">inline(s)</span>`
+priv fn span_inline(mut out: str, cls: str, s: str, depth: u64) {
+    open(mut out, cls)
+    inline_into(mut out, s, depth + 1)
+    close(mut out)
+}
+
+/// `<span class="cls">inline(s)</span>` at the top level (depth 0).
+priv fn span_top(mut out: str, cls: str, s: str) {
+    open(mut out, cls)
+    inline_into(mut out, s, 0)
+    close(mut out)
+}
+
+/// JS `\s`: ASCII whitespace plus the Unicode spaces.
+pub fn is_space_at(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b < 128 { return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 }
+    is_unicode_space(nosk.text.char_at(s, at).c)
+}
+
+priv fn is_unicode_space(c: std.text.Char) -> bool {
+    c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// Byte length of the scalar at `at`.
+priv fn width(s: str, at: u64) -> u64 { std.text.scalar_len(s.byte(at)) }
+
+/// Start of the scalar ending at `at` (`at > 0`).
+priv fn back(s: str, at: u64) -> u64 { std.text.char_start_before(s, at) }
+
+// ---------------------------------------------------------------- inline patterns
+
+/// `code`: a backtick run, content without newlines that doesn't end in a backtick, and a
+/// closing run of exactly the same length.
+priv fn code_end(s: str, i: u64) -> u64 {
+    let k = i
+    while k < s.len() && s.byte(k) == '`' { k += 1 }
+    let run = k - i
+    let j = k + 1
+    while j <= s.len() {
+        let last = s.byte(j - 1)
+        if last == '\n' { return 0 }
+        if j < s.len() && last != '`' && s.byte(j) == '`' {
+            let e = j
+            while e < s.len() && s.byte(e) == '`' { e += 1 }
+            if e - j == run { return e }
+            j = e
+            continue
+        }
+        j += 1
+    }
+    0
+}
+
+/// %%comment%% on one line.
+priv fn comment_end(s: str, i: u64) -> u64 {
+    if !s.matches_at(i, "%%") { return 0 }
+    let j = i + 2
+    while j + 1 < s.len() {
+        if s.byte(j) == '\n' { return 0 }
+        if s.byte(j) == '%' && s.byte(j + 1) == '%' { return j + 2 }
+        j += 1
+    }
+    0
+}
+
+/// [[link]] or ![[embed]]: (open end, content end) — the closer is the 2 bytes after.
+priv fn wiki_at(s: str, i: u64) -> (u64, u64) {
+    let o = if s.byte(i) == '!' { i + 1 } else { i }
+    if !s.matches_at(o, "[[") { return (0, 0) }
+    let c = o + 2
+    let j = c
+    while j < s.len() && s.byte(j) != '[' && s.byte(j) != ']' && s.byte(j) != '\n' { j += 1 }
+    if j > c && s.matches_at(j, "]]") { (c, j) } else { (0, 0) }
+}
+
+/// After "](" at `u`: the url part ends where, and the whole match ends where (after ")").
+priv fn url_tail(s: str, u: u64, angle: bool) -> (u64, u64) {
+    let j = u
+    if angle {
+        if j >= s.len() || s.byte(j) != '<' { return (0, 0) }
+        j += 1
+        while j < s.len() && s.byte(j) != '>' && s.byte(j) != '\n' { j += 1 }
+        if j >= s.len() || s.byte(j) != '>' { return (0, 0) }
+        j += 1
+    } else {
+        while j < s.len() && s.byte(j) != ')' && !is_space_at(s, j) { j += width(s, j) }
+    }
+    if j < s.len() && s.byte(j) == ')' { return (j, j + 1) }
+    // (?:\s+"[^"\n]*")?
+    let k = j
+    while k < s.len() && is_space_at(s, k) { k += width(s, k) }
+    if k == j || k >= s.len() || s.byte(k) != '"' { return (0, 0) }
+    k += 1
+    while k < s.len() && s.byte(k) != '"' && s.byte(k) != '\n' { k += 1 }
+    if k >= s.len() || s.byte(k) != '"' { return (0, 0) }
+    k += 1
+    if k < s.len() && s.byte(k) == ')' { (k, k + 1) } else { (0, 0) }
+}
+
+/// [text](url) or ![alt](url): (text start, text end, url end, match end), or zeros.
+priv fn mdlink_at(s: str, i: u64) -> (u64, u64, u64, u64) {
+    let o = if s.byte(i) == '!' { i + 1 } else { i }
+    if o >= s.len() || s.byte(o) != '[' { return (0, 0, 0, 0) }
+    let t = o + 1
+    let j = t
+    while j < s.len() && s.byte(j) != ']' && s.byte(j) != '\n' { j += 1 }
+    if !s.matches_at(j, "](") { return (0, 0, 0, 0) }
+    let u = j + 2
+    let (ue, end) = url_tail(s, u, true)
+    if end > 0 { return (t, j, ue, end) }
+    let (ue2, end2) = url_tail(s, u, false)
+    if end2 > 0 { (t, j, ue2, end2) } else { (0, 0, 0, 0) }
+}
+
+priv fn url_char(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    !(is_space_at(s, at) || b == '<' || b == '>' || b == '(' || b == ')' || b == '[' || b == ']')
+}
+
+priv fn url_last_ok(b: u8) -> bool {
+    !(b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '"'
+        || b == '*' || b == '_' || b == '~')
+}
+
+/// A bare http(s):// URL, without trailing punctuation.
+priv fn url_end(s: str, i: u64) -> u64 {
+    let start = if s.matches_at(i, "https://") { i + 8 } else if s.matches_at(i, "http://") { i + 7 } else { return 0 }
+    let j = start
+    while j < s.len() && url_char(s, j) { j += width(s, j) }
+    // Back off to the last character that may end a URL.
+    while j > start {
+        let p = back(s, j)
+        if url_last_ok(s.byte(p)) { return j }
+        j = p
+    }
+    0
+}
+
+/// `mm` + non-space ... non-space + `mm` on one line (**, __, ==, ~~): end of the content.
+priv fn pair_end(s: str, i: u64, mm: str) -> u64 {
+    let c = i + mm.len()
+    if !s.matches_at(i, mm) || c >= s.len() || is_space_at(s, c) { return 0 }
+    let j = c + width(s, c)
+    loop {
+        if j > s.len() { return 0 }
+        let p = back(s, j)
+        if s.byte(p) == '\n' { return 0 }
+        if !is_space_at(s, p) && s.matches_at(j, mm) { return j }
+        if j == s.len() { return 0 }
+        j += width(s, j)
+    }
+}
+
+/// *em*: the content end (closing `*` not doubled), or 0.
+priv fn star_em_end(s: str, i: u64) -> u64 {
+    let c = i + 1
+    if c >= s.len() || is_space_at(s, c) || s.byte(c) == '*' { return 0 }
+    let k = c
+    while k < s.len() && s.byte(k) != '*' && s.byte(k) != '\n' { k += 1 }
+    if k >= s.len() || s.byte(k) != '*' { return 0 }
+    if is_space_at(s, back(s, k)) { return 0 }
+    if k + 1 < s.len() && s.byte(k + 1) == '*' { return 0 }
+    k
+}
+
+/// _em_ at word edges: the content end, or 0.
+priv fn under_em_end(s: str, i: u64) -> u64 {
+    if i > 0 && nosk.text.is_word(nosk.text.char_before(s, i)) { return 0 }
+    let c = i + 1
+    if c >= s.len() || is_space_at(s, c) || s.byte(c) == '_' { return 0 }
+    let k = c
+    while k < s.len() && s.byte(k) != '_' && s.byte(k) != '\n' { k += 1 }
+    if k >= s.len() || s.byte(k) != '_' { return 0 }
+    if is_space_at(s, back(s, k)) { return 0 }
+    if k + 1 < s.len() && nosk.text.is_word(nosk.text.char_at(s, k + 1).c) { return 0 }
+    k
+}
+
+/// $math$ on one line.
+priv fn math_end(s: str, i: u64) -> u64 {
+    let c = i + 1
+    if c >= s.len() || is_space_at(s, c) { return 0 }
+    let k = c
+    while k < s.len() && s.byte(k) != '$' && s.byte(k) != '\n' { k += 1 }
+    if k >= s.len() || s.byte(k) != '$' { return 0 }
+    if k > c && !is_space_at(s, back(s, k)) { return k + 1 }
+    if k + 1 < s.len() && s.byte(k + 1) == '$' { return k + 2 }
+    0
+}
+
+/// #tag, not inside a word or after & / #, and not all digits.
+priv fn tag_end(s: str, i: u64) -> u64 {
+    if i > 0 {
+        let p = nosk.text.char_before(s, i)
+        if nosk.text.is_word(p) || p == '_' || p == '&' || p == '/' || p == '#' { return 0 }
+    }
+    let n = nosk.note.tag_len(s, i + 1)
+    if n == 0 { 0 } else { i + 1 + n }
+}
+
+/// " ^block-id" at the very end.
+priv fn block_id_end(s: str, i: u64) -> u64 {
+    let c = i + width(s, i)
+    if c >= s.len() || s.byte(c) != '^' { return 0 }
+    let k = c + 1
+    while k < s.len() && (std.text.is_ascii_alnum(s.byte(k)) || s.byte(k) == '-') { k += 1 }
+    if k > c + 1 && k == s.len() { k } else { 0 }
+}
+
+/// Bytes that can start one of the patterns; everything else is copied straight through.
+priv fn may_start(s: str, i: u64) -> bool {
+    let b = s.byte(i)
+    b == '`' || b == '%' || b == '[' || b == '!' || b == 'h' || b == '*' || b == '_' || b == '='
+        || b == '~' || b == '$' || b == '#' || is_space_at(s, i)
+}
+
+/// Try every pattern at `i`, in order; draw the first that matches and return its end (0: none).
+priv fn try_at(mut out: str, s: str, i: u64, depth: u64) -> u64 {
+    let b = s.byte(i)
+    if b == '`' {
+        let e = code_end(s, i)
+        if e > 0 { span_esc(mut out, "md-code", s[i..e]); return e }
+    }
+    if b == '%' {
+        let e = comment_end(s, i)
+        if e > 0 { span_esc(mut out, "md-comment", s[i..e]); return e }
+    }
+    if b == '[' || b == '!' {
+        let (c, j) = wiki_at(s, i)
+        if c > 0 {
+            span_esc(mut out, "md-mark", s[i..c])
+            span_esc(mut out, "md-link", s[c..j])
+            span_raw(mut out, "md-mark", "]]")
+            return j + 2
+        }
+        let (t, te, ue, end) = mdlink_at(s, i)
+        if end > 0 {
+            span_esc(mut out, "md-mark", s[i..t])
+            span_inline(mut out, "md-link", s[t..te], depth)
+            span_esc(mut out, "md-mark", "](")
+            span_esc(mut out, "md-url", s[te + 2..ue])
+            span_raw(mut out, "md-mark", ")")
+            return end
+        }
+    }
+    if b == 'h' {
+        let e = url_end(s, i)
+        if e > 0 { span_esc(mut out, "md-url", s[i..e]); return e }
+    }
+    if b == '*' || b == '_' {
+        let mm = if b == '*' { "**" } else { "__" }
+        let e = pair_end(s, i, mm)
+        if e > 0 {
+            span_raw(mut out, "md-mark", mm)
+            span_inline(mut out, "md-strong", s[i + 2..e], depth)
+            span_raw(mut out, "md-mark", mm)
+            return e + 2
+        }
+    }
+    if b == '=' {
+        let e = pair_end(s, i, "==")
+        if e > 0 {
+            span_raw(mut out, "md-mark", "==")
+            span_inline(mut out, "md-hl", s[i + 2..e], depth)
+            span_raw(mut out, "md-mark", "==")
+            return e + 2
+        }
+    }
+    if b == '~' {
+        let e = pair_end(s, i, "~~")
+        if e > 0 {
+            span_raw(mut out, "md-mark", "~~")
+            span_inline(mut out, "md-del", s[i + 2..e], depth)
+            span_raw(mut out, "md-mark", "~~")
+            return e + 2
+        }
+    }
+    if b == '*' || b == '_' {
+        let e = if b == '*' { star_em_end(s, i) } else { under_em_end(s, i) }
+        if e > 0 {
+            let m = if b == '*' { "*" } else { "_" }
+            span_raw(mut out, "md-mark", m)
+            span_inline(mut out, "md-em", s[i + 1..e], depth)
+            span_raw(mut out, "md-mark", m)
+            return e + 1
+        }
+    }
+    if b == '$' {
+        let e = math_end(s, i)
+        if e > 0 { span_esc(mut out, "md-math", s[i..e]); return e }
+    }
+    if b == '#' {
+        let e = tag_end(s, i)
+        if e > 0 { span_esc(mut out, "md-tag", s[i..e]); return e }
+    }
+    if is_space_at(s, i) {
+        let e = block_id_end(s, i)
+        if e > 0 { span_esc(mut out, "md-comment", s[i..e]); return e }
+    }
+    0
+}
+
+priv fn inline_into(mut out: str, s: str, depth: u64) {
+    if depth > 3 {
+        esc(mut out, s)
+        return
+    }
+    // Plain text is flushed before each attempt; the output is the same concatenation.
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if may_start(s, i) {
+            esc(mut out, s[plain..i])
+            plain = i
+            let e = try_at(mut out, s, i, depth)
+            if e > 0 {
+                i = e
+                plain = e
+                continue
+            }
+        }
+        i += width(s, i)
+    }
+    esc(mut out, s[plain..])
+}
+
+/// Highlight inline markdown in one line (or part of one).
+pub fn highlight_inline(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + s.len() / 2)
+    inline_into(mut out, s, 0)
+    out
+}
+
+// ---------------------------------------------------------------- lines
+
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && is_space_at(s, k) { k += width(s, k) }
+    k
+}
+
+/// ^((?:\s*>)+\s?) — the length of a quote prefix, or 0.
+priv fn quote_prefix(line: str) -> u64 {
+    let end: u64 = 0
+    let k: u64 = 0
+    loop {
+        let g = skip_space(line, k)
+        if g < line.len() && line.byte(g) == '>' {
+            end = g + 1
+            k = g + 1
+            continue
+        }
+        break
+    }
+    if end == 0 { return 0 }
+    if end < line.len() && is_space_at(line, end) { end + width(line, end) } else { end }
+}
+
+/// ^\s{0,3}([-*_])(?:\s*\1){2,}\s*$
+priv fn is_rule(line: str) -> bool {
+    let k: u64 = 0
+    let lead: u64 = 0
+    while k < line.len() && is_space_at(line, k) && lead < 3 {
+        k += width(line, k)
+        lead += 1
+    }
+    if k >= line.len() { return false }
+    let c = line.byte(k)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let count: u64 = 0
+    while k < line.len() {
+        if line.byte(k) == c {
+            count += 1
+            k += 1
+        } else if is_space_at(line, k) {
+            k += width(line, k)
+        } else {
+            return false
+        }
+    }
+    count >= 3
+}
+
+priv fn body_into(mut out: str, line: str) {
+    let q = quote_prefix(line)
+    if q > 0 {
+        span_esc(mut out, "md-mark", line[..q])
+        let rest = line[q..].clone()
+        if rest.starts_with("[!") {
+            let j: u64 = 2
+            while j < rest.len() && rest.byte(j) != ']' && rest.byte(j) != '\n' { j += 1 }
+            if j > 2 && j < rest.len() && rest.byte(j) == ']' {
+                let e = if j + 1 < rest.len() && (rest.byte(j + 1) == '+' || rest.byte(j + 1) == '-') { j + 2 } else { j + 1 }
+                span_raw(mut out, "md-mark", "[!")
+                span_esc(mut out, "md-callout", rest[2..j])
+                span_esc(mut out, "md-mark", rest[j..e])
+                span_top(mut out, "md-callout-title", rest[e..])
+                return
+            }
+        }
+        body_into(mut out, rest)
+        return
+    }
+    // ^(#{1,6})(\s+)(.*)$
+    let h: u64 = 0
+    while h < line.len() && line.byte(h) == '#' { h += 1 }
+    if h >= 1 && h <= 6 && h < line.len() && is_space_at(line, h) {
+        let g = skip_space(line, h)
+        out.push("<span class=\"md-h md-h")
+        out.push_u64(h)
+        out.push("\">")
+        span_raw(mut out, "md-mark", line[..g])
+        inline_into(mut out, line[g..], 0)
+        close(mut out)
+        return
+    }
+    if is_rule(line) {
+        span_esc(mut out, "md-mark", line)
+        return
+    }
+    // ^(\s*)([-*+]|\d+[.)])(\s+)(\[([^\]])\](?=\s|$))?(.*)$
+    let ind = skip_space(line, 0)
+    let m = ind
+    if m < line.len() && (line.byte(m) == '-' || line.byte(m) == '*' || line.byte(m) == '+') {
+        m += 1
+    } else {
+        while m < line.len() && std.text.is_ascii_digit(line.byte(m)) { m += 1 }
+        if m > ind && m < line.len() && (line.byte(m) == '.' || line.byte(m) == ')') { m += 1 } else { m = ind }
+    }
+    if m > ind && m < line.len() && is_space_at(line, m) {
+        let g = skip_space(line, m)
+        let box_end: u64 = 0
+        let done = false
+        if g < line.len() && line.byte(g) == '[' && g + 1 < line.len() && line.byte(g + 1) != ']' {
+            let st = g + 1
+            let close_at = st + width(line, st)
+            if close_at < line.len() && line.byte(close_at) == ']'
+                && (close_at + 1 == line.len() || is_space_at(line, close_at + 1)) {
+                box_end = close_at + 1
+                done = line.byte(st) != ' '
+            }
+        }
+        esc(mut out, line[..ind])
+        span_esc(mut out, "md-list", line[ind..m])
+        out.push(line[m..g])
+        let rest_at = g
+        if box_end > 0 {
+            span_esc(mut out, if done { "md-task md-task--done" } else { "md-task" }, line[g..box_end])
+            rest_at = box_end
+        }
+        if done {
+            span_top(mut out, "md-done", line[rest_at..])
+        } else {
+            inline_into(mut out, line[rest_at..], 0)
+        }
+        return
+    }
+    inline_into(mut out, line, 0)
+}
+
+/// ^(\s*)(`{3,}|~{3,})(.*)$ — (marker byte, run length, info start), or run 0.
+priv fn fence_at(line: str) -> (u8, u64, u64) {
+    let k = skip_space(line, 0)
+    if k >= line.len() { return (0, 0, 0) }
+    let c = line.byte(k)
+    if c != '`' && c != '~' { return (0, 0, 0) }
+    let e = k
+    while e < line.len() && line.byte(e) == c { e += 1 }
+    if e - k < 3 { return (0, 0, 0) }
+    (c, e - k, e)
+}
+
+/// ^([\w -]+)(:)(.*)$ — the key's end (where the colon is), or 0.
+priv fn key_end(line: str) -> u64 {
+    let k: u64 = 0
+    while k < line.len() {
+        let b = line.byte(k)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == ' ' || b == '-') { break }
+        k += 1
+    }
+    if k > 0 && k < line.len() && line.byte(k) == ':' { k } else { 0 }
+}
+
+/// The whole note as highlighted HTML (same characters, wrapped in spans).
+pub fn highlight_markdown(text: str) -> str {
+    let out = std.text.with_capacity(text.len() * 2)
+    let lines = text.split("\n")
+    let fence_char: u8 = 0
+    let fence_len: u64 = 0
+    let frontmatter = lines.len() > 0 && lines[0] == "---"
+    for n in 0..lines.len() {
+        if n > 0 { out.push("\n") }
+        let line = lines[n]
+        if frontmatter {
+            if n == 0 {
+                span_raw(mut out, "md-mark", line)
+            } else if line == "---" || line == "..." {
+                frontmatter = false
+                span_raw(mut out, "md-mark", line)
+            } else {
+                let k = key_end(line)
+                if k > 0 {
+                    span_esc(mut out, "md-key", line[..k])
+                    span_raw(mut out, "md-mark", ":")
+                    span_top(mut out, "md-meta", line[k + 1..])
+                } else {
+                    span_top(mut out, "md-meta", line)
+                }
+            }
+            continue
+        }
+        let (c, run, info) = fence_at(line)
+        if fence_len > 0 {
+            if run > 0 && c == fence_char && run >= fence_len && blank(line, info) {
+                fence_len = 0
+                span_esc(mut out, "md-fence", line)
+            } else {
+                span_esc(mut out, "md-code-block", line)
+            }
+            continue
+        }
+        if run > 0 {
+            fence_char = c
+            fence_len = run
+            span_esc(mut out, "md-fence", line)
+            continue
+        }
+        body_into(mut out, line)
+    }
+    out
+}
+
+/// Whether `s[from..]` is only whitespace.
+priv fn blank(s: str, from: u64) -> bool { skip_space(s, from) >= s.len() }

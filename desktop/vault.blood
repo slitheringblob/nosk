@@ -1,0 +1,178 @@
+// The vault on disk: listing it, reading and writing files, moving them and deleting them into
+// `.trash`. Paths here are vault-relative and already passed `desk.paths.clean`. Writes go to a
+// temporary file first and are renamed into place, so a crash never leaves half a note, and no
+// write goes through a symbolic link, so nothing outside the vault folder can be changed.
+namespace desk.vault
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Entry {
+    pub path: str,
+    pub kind: str,
+    pub size: u64,
+    /// Milliseconds since 1970.
+    pub mtime: i64,
+}
+
+/// Why a write was refused.
+@derive(std.Show, std.Eq)
+pub struct Refused {
+    pub reason: str,
+}
+
+/// Every tracked file under `root`, sorted by path. Symbolic links are skipped, not followed.
+pub fn scan(root: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let dirs: Vec<str> = [""]
+    loop {
+        if dirs.len() == 0 { break }
+        let rel = dirs.pop() ?? ""
+        // An unreadable folder is left out, like one nosk doesn't track.
+        let listed = if rel.len() == 0 { std.sys.Fs.list(root) ?? [] } else { std.sys.Fs.list(desk.paths.join(root, rel)) ?? [] }
+        for e in listed {
+            let path = if rel.len() == 0 { e.name.clone() } else { "${rel}/${e.name}" }
+            match e.kind {
+                .Dir => {
+                    if !e.name.starts_with(".") || e.name == ".obsidian" { dirs.push(path) }
+                }
+                .File => {
+                    if desk.paths.is_tracked(path) {
+                        if entry(root, path) is .Some(found) { out.push(found) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// The listing entry for one file, or `.None` when it isn't a regular file any more.
+pub fn entry(root: str, path: str) -> Option<Entry> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(desk.paths.join(root, path))? } catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) { return .None }
+    .Some(Entry { path: path.clone(), kind: desk.paths.kind_of(path), size: st.len, mtime: st.modified.ns / 1_000_000 })
+}
+
+/// A file's bytes.
+pub fn read(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let full = desk.paths.join(root, path)
+    let st = std.sys.Fs.stat(full)?
+    if !(st.kind is .File) { fail Refused { reason: "not a file: ${path}" } }
+    check_parents(root, path)?
+    std.sys.Fs.read(full)?
+}
+
+/// Writes `bytes` to `path`, creating folders as needed, through a temporary file and a rename.
+pub fn write(root: str, path: str, bytes: Vec<u8>) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    make_parents(root, path)?
+    let full = desk.paths.join(root, path)
+    let existing: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+    if existing is .Some(st) {
+        if !(st.kind is .File) { fail Refused { reason: "not a file: ${path}" } }
+    }
+    let tmp = temp_path(full)
+    std.sys.Fs.write(tmp, bytes)?
+    try { std.sys.Fs.rename(tmp, full)? } catch {
+        std.sys.IoError { path: p, kind } => {
+            // Best effort: the rename's error is the one worth reporting.
+            std.sys.Fs.remove(tmp) ?? ()
+            fail std.sys.IoError { path: p, kind }
+        }
+    }
+    entry(root, path) ?? fail Refused { reason: "vanished after writing: ${path}" }
+}
+
+/// Moves `from` to `to` (refusing to replace a file), then drops folders the move left empty.
+pub fn rename(root: str, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if from == to { return }
+    check_parents(root, from)?
+    let source = desk.paths.join(root, from)
+    let st = std.sys.Fs.stat(source)?
+    if !(st.kind is .File) { fail Refused { reason: "not a file: ${from}" } }
+    let target = desk.paths.join(root, to)
+    if exists(target) { fail Refused { reason: "already exists: ${to}" } }
+    make_parents(root, to)?
+    std.sys.Fs.rename(source, target)?
+    prune_dirs(root, desk.paths.dir_of(from))
+}
+
+/// Moves a file into `.trash`, keeping its folders, so a delete can be undone by hand.
+/// Returns where it went.
+pub fn trash(root: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    check_parents(root, path)?
+    let source = desk.paths.join(root, path)
+    let st = std.sys.Fs.stat(source)?
+    if !(st.kind is .File) { fail Refused { reason: "not a file: ${path}" } }
+    if st.len == 0 {
+        // Nothing to keep (an untitled note left empty): don't fill the trash with them.
+        std.sys.Fs.remove(source)?
+        prune_dirs(root, desk.paths.dir_of(path))
+        return ""
+    }
+    let dest = "${desk.paths.TRASH}/${path}"
+    if exists(desk.paths.join(root, dest)) {
+        dest = desk.paths.conflict_path(dest, "deleted ${std.sys.Clock.wall().ns / 1_000_000}")
+    }
+    make_parents(root, dest)?
+    std.sys.Fs.rename(source, desk.paths.join(root, dest))?
+    prune_dirs(root, desk.paths.dir_of(path))
+    dest
+}
+
+priv fn exists(full: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(full)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Refuses a path whose folders include a symbolic link (or something that isn't a folder).
+priv fn check_parents(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let dir = desk.paths.dir_of(path)
+    if dir.len() == 0 { return }
+    let at = ""
+    for part in dir.split("/") {
+        if at.len() > 0 { at.push("/") }
+        at.push(part)
+        let st = std.sys.Fs.stat(desk.paths.join(root, at))?
+        if !(st.kind is .Dir) { fail Refused { reason: "not a folder: ${at}" } }
+    }
+}
+
+/// Creates the folders above `path`, refusing to go through a symbolic link.
+priv fn make_parents(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let dir = desk.paths.dir_of(path)
+    if dir.len() == 0 { return }
+    let at = ""
+    for part in dir.split("/") {
+        if at.len() > 0 { at.push("/") }
+        at.push(part)
+        let full = desk.paths.join(root, at)
+        let st: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => .None }
+        match st {
+            .Some(s) => {
+                if !(s.kind is .Dir) { fail Refused { reason: "not a folder: ${at}" } }
+            }
+            .None => std.sys.Fs.create_dir_mode(full, 0o755u32)?
+        }
+    }
+}
+
+/// Removes empty folders from `dir` upward (never the vault folder itself).
+priv fn prune_dirs(root: str, dir: str) needs { std.sys.Fs } {
+    let at = dir.clone()
+    loop {
+        if at.len() == 0 { break }
+        let full = desk.paths.join(root, at)
+        let listed = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => break }
+        if listed.len() > 0 { break }
+        let removed = try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+        if !removed { break }
+        at = desk.paths.dir_of(at)
+    }
+}
+
+/// A hidden name next to `full`, unique to this process and moment.
+priv fn temp_path(full: str) -> str needs { std.sys.Clock } {
+    let dir = desk.paths.dir_of(full)
+    let name = desk.paths.base_of(full)
+    "${dir}/.${name}.nosk-${std.sys.Clock.now()}.tmp"
+}

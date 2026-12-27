@@ -7,10 +7,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **nosk** is a task and notes management system designed to sync seamlessly across devices.
 
 It is moving to a git-backed, serverless design: a static app (GitHub Pages) that reads and writes
-an Obsidian vault in a GitHub repo. Read `project_plan/GIT_BACKED_PLAN.md` first; milestone 1
-(vault reading and editing) lives in `frontend/index.html` + `frontend/js/vault/`. The earlier
-FastAPI + block-editor build is still in `backend/` and `frontend/legacy.html`; its plan is
-`project_plan/PROJECT_PLAN.md` ("Status & Revisions" section).
+an Obsidian vault in a GitHub repo. Its logic is being rewritten in Blood (`core/`, compiled to
+`frontend/nosk.wasm`); `core/README.md` has the plan and what has moved so far. Read
+`project_plan/GIT_BACKED_PLAN.md` first; milestone 1 (vault reading and editing) lives in
+`frontend/index.html` + `frontend/js/vault/`. The Linux desktop app is `desktop/` (Blood; see
+`desktop/README.md`). The earlier FastAPI + block-editor build is still
+in `backend/` and `frontend/legacy.html`; its plan is `project_plan/PROJECT_PLAN.md` ("Status &
+Revisions" section).
 
 ## Project Goals
 
@@ -23,6 +26,12 @@ FastAPI + block-editor build is still in `backend/` and `frontend/legacy.html`; 
 ```bash
 cd frontend && python -m http.server 3000                                 # vault app on :3000
 cd frontend && npm test                                                   # vitest + jsdom
+cd core && blood test                                                     # the Blood core's tests
+cd core && blood check && blood lint                                      # Blood finish gate
+cd frontend && npm run core                                               # rebuild nosk.wasm (needs wasm-ld / $BLOOD_WASM_LD)
+cd desktop && blood test && blood check && blood lint                     # desktop app
+cd desktop && blood build . --release -o build/nosk                       # then: build/nosk ~/notes --app-dir ../frontend
+desktop/package.sh                                                        # .deb + tarball in desktop/dist/
 # legacy server build:
 cd backend && source venv/bin/activate && uvicorn app.main:app --reload   # API on :8000
 cd backend && source venv/bin/activate && pytest                          # backend tests
@@ -35,6 +44,15 @@ cd frontend && npm run vendor                                             # refr
 
 ## Architecture: vault mode (`frontend/js/vault/`)
 
+- **The Blood core decides; JS moves bytes.** `core/*.blood` holds links, merge, daily notes,
+  frontmatter/tags, search and highlighting; `js/vault/core.js` loads `nosk.wasm` (top-level
+  await) and wraps its exports. `links.js`, `merge.js`, `daily.js`, `search.js` and
+  `highlight.js` are thin wrappers that keep their old interfaces, so the vitest suite checks
+  the core. Port a module the same way: Blood with `*_tests.blood`, an export in
+  `core/abi.blood`, a wrapper in `core.js`, then the JS module delegates. Rebuild and commit
+  `nosk.wasm` after any `.blood` change. The core keeps a copy of the vault (`CoreVault`), which
+  `VaultSearch` refreshes from the store after `invalidate()`. The CSP needs
+  `'wasm-unsafe-eval'` for WebAssembly.
 - **The repo is the source of truth.** `github.js` talks to api.github.com directly (CORS) with a
   fine-grained token stored in IndexedDB. Never add a server dependency.
 - **Pull** (`sync.js`): branch head → if changed, recursive tree → download only blobs whose sha
@@ -67,8 +85,28 @@ cd frontend && npm run vendor                                             # refr
   then `hydrate()` adds images, embeds, callouts, math, highlighting. Link resolution follows
   Obsidian (`links.js`).
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
-- **Deploy**: `.github/workflows/pages.yml` copies an explicit file list; add new shell files
-  there and to `sw.js` `SHELL`.
+- **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
+  `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to
+  `sw.js` `SHELL` (bump its `VERSION` when the shell changes).
+
+## Architecture: desktop app (`desktop/`)
+
+- **Same app, different sync.** The Blood program serves `frontend/` plus a vault API on
+  127.0.0.1 and opens a Chromium `--app` window. It injects `<meta name="nosk-desktop">` into
+  `index.html`; `app.start()` then uses `LocalSync` (`js/vault/local.js`) instead of
+  `VaultSync`. `LocalSync` keeps `VaultSync`'s interface (`files/text/entry/saveLocal/
+  moveLocal/pull/push/hold`...), so the UI code is shared; when the UI needs sync internals, add
+  a method to both rather than reaching into `this.store`. `this.github` is null on desktop.
+- **The disk is the source of truth.** Saves are written through at once (atomic temp + rename);
+  there is no pending store. `pull` asks `/api/changes?since=` (the server's change log, fed by
+  its own writes and the inotify watcher) and ignores echoes of its own saves.
+- **Modes:** `folder` (files only) and `git` (`git.blood`: commit all but held paths, fetch,
+  merge, conflict copies like `merge3`'s, push with retries). Git runs synchronously inside the
+  request, so a sync blocks other API calls until it's done.
+- **Security:** API calls need the `nosk_key` cookie, `X-Nosk: 1`, a loopback `Host`, and a
+  same-origin `Origin`/`Sec-Fetch-Site`. All vault paths go through `desk.paths.clean`; never
+  touch the filesystem with an unchecked path. Raw files get `Content-Security-Policy: sandbox`
+  (except PDFs, which Chrome won't render sandboxed).
 
 ## Architecture: legacy server build
 

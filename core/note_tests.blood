@@ -1,0 +1,37 @@
+namespace nosk.note
+
+test "frontmatter splits off and parses scalars and lists" {
+    let s = split_frontmatter("---\ntitle: 'Plan'\ntags: [work, \"big\"]\naliases:\n  - one\n  - two\n---\nBody")
+    assert s.has_frontmatter
+    assert s.body == "Body"
+    assert s.props.get("title") == .Some(.Text("Plan"))
+    assert s.props.get("tags") == .Some(.List(["work", "big"]))
+    assert s.props.get("aliases") == .Some(.List(["one", "two"]))
+}
+
+test "a note without frontmatter is all body" {
+    let s = split_frontmatter("# Hi\n---\n")
+    assert !s.has_frontmatter && s.body == "# Hi\n---\n"
+    let open = split_frontmatter("---\nno end")
+    assert !open.has_frontmatter
+}
+
+test "empty lists read as empty values and CRLF works" {
+    let s = split_frontmatter("---\r\ntags:\r\nx: 1\r\n---\r\nB")
+    assert s.has_frontmatter && s.body == "B"
+    assert s.props.get("tags") == .Some(.Text(""))
+    assert s.props.get("x") == .Some(.Text("1"))
+}
+
+test "tags come from frontmatter and the body, not code" {
+    let tags = note_tags("---\ntags: [work]\n---\nThe plan for #launch. Rocket.\n`#not` and\n```\n#code\n```\n#2024 (#a/b)")
+    assert tags.len() == 3
+    assert tags[0] == "work" && tags[1] == "launch" && tags[2] == "a/b"
+}
+
+test "tags need a letter and a space or paren before them" {
+    let tags = note_tags("x#no #ok #123 #ünï")
+    assert tags.len() == 2 && tags[0] == "ok" && tags[1] == "ünï"
+    let fm = note_tags("---\ntag: \"#one, two\"\n---\n")
+    assert fm.len() == 2 && fm[0] == "one" && fm[1] == "two"
+}

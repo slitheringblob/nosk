@@ -1,0 +1,483 @@
+namespace nosk.abi
+
+// The WebAssembly surface the browser host calls (`frontend/js/vault/core.js`).
+//
+// Every string crosses as UTF-8 bytes. A call that returns data writes it into `out` and
+// returns its full length: when that is more than `out.len()`, the host grows `out` and calls
+// again (nothing in the core changes on a call that returns data). Lists come back as a run of
+// fields, each a little-endian u32 length and then its bytes. A negative result means "none".
+//
+// The vault lives here between calls behind a handle from `nosk_vault_new`.
+
+pub const NONE: i64 = -1
+pub const BAD_HANDLE: i64 = -2
+pub const BAD_UTF8: i64 = -3
+
+/// Copy `src` into `out` (as much as fits) and return its full length.
+priv fn finish(src: [u8], mut out: [u8]) -> i64 {
+    let _ = std.slice.copy_bytes(mut out, src)
+    src.len().to_i64()
+}
+
+priv fn text(b: [u8]) -> Option<str> {
+    .Some(std.text.from_utf8_slice(b) catch { std.Malformed => return .None })
+}
+
+/// A list of fields: u32 length, then bytes, for each.
+pub struct Fields {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn Fields.new() -> Fields { Fields { buf: std.bytes.Bytes.new() } }
+
+pub fn Fields.str(mut f: Fields, s: str) {
+    f.buf.push_u32_le(s.len().to_u32())
+    f.buf.push_str(s)
+}
+
+pub fn Fields.u64(mut f: Fields, n: u64) {
+    let s = ""
+    s.push_u64(n)
+    f.str(s)
+}
+
+/// The fields of `b`, as strings.
+pub fn read_fields(b: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if at + 4 > b.len() { return .None }
+        let n = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+        at += 4
+        if at + n > b.len() { return .None }
+        let .Some(s) = text(b[at..at + n]) else { return .None }
+        out.push(s)
+        at += n
+    }
+    .Some(out)
+}
+
+@export("nosk_abi_version")
+pub fn c_abi_version() -> u32 { 1 }
+
+// ---------------------------------------------------------------- merge
+
+/// `merge3`: fields [conflicts, text].
+@export("nosk_merge3")
+pub fn c_merge3(base: [u8], ours: [u8], theirs: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = text(base) else { return BAD_UTF8 }
+    let .Some(o) = text(ours) else { return BAD_UTF8 }
+    let .Some(t) = text(theirs) else { return BAD_UTF8 }
+    let m = nosk.merge.merge3(b, o, t)
+    let f = Fields.new()
+    f.u64(m.conflicts)
+    f.str(m.text)
+    finish(f.buf.view_of(), mut out)
+}
+
+/// git's blob sha of `content`, 40 hex bytes.
+@export("nosk_blob_sha")
+pub fn c_blob_sha(content: [u8], mut out: [u8]) -> i64 {
+    finish(std.bytes.of_str(nosk.merge.git_blob_sha(content)), mut out)
+}
+
+// ---------------------------------------------------------------- vault
+
+@export("nosk_vault_new")
+pub fn c_vault_new() -> u64 {
+    match std.hot.try_box_new<nosk.vault.Vault>(nosk.vault.Vault.new()) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("nosk_vault_free")
+pub fn c_vault_free(handle: u64) {
+    if std.hot.try_box_take<nosk.vault.Vault>(handle) is .Some(v) { let _ = v }
+}
+
+/// Add or replace a file. `kind`: 0 note, 1 other, 2 config.
+@export("nosk_vault_set")
+pub fn c_vault_set(handle: u64, path: [u8], kind: u32, body: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    let .Some(t) = text(body) else { return BAD_UTF8 }
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    v.set(p, nosk.vault.Kind.from_u32(kind), t)
+    let n = v.len().to_i64()
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    n
+}
+
+/// Forget a file: 1 if it was there, 0 if not.
+@export("nosk_vault_remove")
+pub fn c_vault_remove(handle: u64, path: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    let had = v.remove(p)
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    if had { 1 } else { 0 }
+}
+
+@export("nosk_vault_clear")
+pub fn c_vault_clear(handle: u64) -> i64 {
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    v.clear()
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    0
+}
+
+/// Resolve a link from `from`. `mode`: 0 wikilink, 1 markdown href, 2 strict wikilink,
+/// 3 strict markdown link. Writes the vault path; `NONE` when it names nothing.
+@export("nosk_resolve")
+pub fn c_resolve(handle: u64, mode: u32, target: [u8], from: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(target) else { return BAD_UTF8 }
+    let .Some(f) = text(from) else { return BAD_UTF8 }
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    v.ready()
+    let hit = {
+        let idx = v.links()
+        match mode {
+            0 => idx.resolve_wikilink(t, f)
+            1 => idx.resolve_href(t, f)
+            2 => idx.resolve_strict(t, f, false)
+            _ => idx.resolve_strict(t, f, true)
+        }
+    }
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    match hit {
+        .Some(path) => finish(std.bytes.of_str(path), mut out)
+        .None => NONE
+    }
+}
+
+/// Run `f` on the vault behind `handle` and put it back.
+priv fn with_vault(handle: u64, f: (mut nosk.vault.Vault) -> i64) -> i64 {
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    let r = f(mut v)
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    r
+}
+
+/// Replace every file at once: fields [path, kind, text] per file (kind "0" note, "1" other,
+/// "2" config). Returns the file count.
+@export("nosk_vault_load")
+pub fn c_vault_load(handle: u64, blob: [u8]) -> i64 {
+    let .Some(fields) = read_fields(blob) else { return BAD_UTF8 }
+    if fields.len() % 3 != 0 { return BAD_UTF8 }
+    let files: Vec<nosk.vault.File> = Vec.with_capacity(fields.len() / 3)
+    let i: u64 = 0
+    while i < fields.len() {
+        let kind = nosk.vault.Kind.from_u32(if fields[i + 1] == "0" { 0 } else if fields[i + 1] == "2" { 2 } else { 1 })
+        files.push(nosk.vault.File { path: fields[i].clone(), kind, text: fields[i + 2].clone() })
+        i += 3
+    }
+    let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(handle) else { return BAD_HANDLE }
+    v.load(move files)
+    let n = v.len().to_i64()
+    std.hot.box_put<nosk.vault.Vault>(handle, move v)
+    n
+}
+
+// ---------------------------------------------------------------- search
+
+/// The quick switcher: fields [path] per match, best first.
+@export("nosk_files")
+pub fn c_files(handle: u64, query: [u8], limit: u32, mut out: [u8]) -> i64 {
+    let .Some(q) = text(query) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for p in nosk.search.files(mut v, q, limit.to_u64()) { f.str(p) }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Full-text search: fields [path, name, snippet] per hit, best first.
+@export("nosk_full_text")
+pub fn c_full_text(handle: u64, query: [u8], limit: u32, mut out: [u8]) -> i64 {
+    let .Some(q) = text(query) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for h in nosk.search.full_text(mut v, q, limit.to_u64()) {
+            f.str(h.path)
+            f.str(h.name)
+            f.str(h.snippet)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Every tag: fields [tag, count] per tag, most used first.
+@export("nosk_tags")
+pub fn c_tags(handle: u64, mut out: [u8]) -> i64 {
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for t in nosk.search.tags(mut v) {
+            f.str(t.0)
+            f.u64(t.1)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// Notes linking to `path`: fields [path, name] per note, by name.
+@export("nosk_backlinks")
+pub fn c_backlinks(handle: u64, path: [u8], mut out: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        for b in nosk.search.backlinks(mut v, p) {
+            f.str(b.0)
+            f.str(b.1)
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------- graph
+
+/// The vault's graph (`nosk.graph.build`) in one call. `flags`: 1 missing links, 2 attachments,
+/// 4 tags, 8 orphans. A non-empty `focus` (a path) asks for its local graph, `depth` links deep.
+/// Writes, all little-endian u32 unless noted: node count N, edge count E, folder count F, tag
+/// count T, focus node (u32 max: none); N kind bytes (0 note, 1 attachment, 2 tag, 3 missing)
+/// padded with zeros to a multiple of 4; N folder indices; N tag indices (u32 max: none); E
+/// edge sources; E edge targets; then N + F + T fields: node keys, folders, tags.
+@export("nosk_graph")
+pub fn c_graph(handle: u64, flags: u32, focus: [u8], depth: u32, mut out: [u8]) -> i64 {
+    let .Some(f) = text(focus) else { return BAD_UTF8 }
+    let opts = nosk.graph.Options {
+        missing: (flags & 1) != 0, attachments: (flags & 2) != 0, tags: (flags & 4) != 0,
+        orphans: (flags & 8) != 0, focus: f, depth: depth.to_u64(),
+    }
+    let buf = std.bytes.Bytes.new()
+    let r = with_vault(handle) { v =>
+        let g = nosk.graph.build(mut v, opts)
+        let n = g.keys.len()
+        buf.push_u32_le(n.to_u32())
+        buf.push_u32_le(g.src.len().to_u32())
+        buf.push_u32_le(g.folders.len().to_u32())
+        buf.push_u32_le(g.tags.len().to_u32())
+        buf.push_u32_le(g.focus)
+        for k in g.kinds { buf.push_byte(k.to_u8()) }
+        for _ in 0..(4 - n % 4) % 4 { buf.push_byte(0) }
+        for x in g.folder { buf.push_u32_le(x) }
+        for x in g.tag { buf.push_u32_le(x) }
+        for x in g.src { buf.push_u32_le(x) }
+        for x in g.dst { buf.push_u32_le(x) }
+        let f = Fields { buf: std.mem.take(mut buf) }
+        for s in g.keys { f.str(s) }
+        for s in g.folders { f.str(s) }
+        for s in g.tags { f.str(s) }
+        buf = f.buf
+        0
+    }
+    if r < 0 { return r }
+    finish(buf.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------- notes
+
+/// Links a note mentions: fields [kind ("wiki" or "href"), target] per link.
+@export("nosk_outgoing")
+pub fn c_outgoing(note: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(note) else { return BAD_UTF8 }
+    let f = Fields.new()
+    for link in nosk.links.outgoing_links(t) {
+        f.str(match link.kind { .Wiki => "wiki", .Href => "href" })
+        f.str(link.target)
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The editor's highlighted copy of a note.
+@export("nosk_highlight")
+pub fn c_highlight(note: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(note) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.highlight.highlight_markdown(t)), mut out)
+}
+
+@export("nosk_highlight_inline")
+pub fn c_highlight_inline(line: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(line) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.highlight.highlight_inline(t)), mut out)
+}
+
+/// `match_lines` over two lists of lines (fields): one field per line of `a`, the index in `b`
+/// as decimal, or "-1".
+@export("nosk_match_lines")
+pub fn c_match_lines(a: [u8], b: [u8], mut out: [u8]) -> i64 {
+    let .Some(la) = read_fields(a) else { return BAD_UTF8 }
+    let .Some(lb) = read_fields(b) else { return BAD_UTF8 }
+    let f = Fields.new()
+    for m in nosk.merge.match_lines(la, lb) {
+        let s = ""
+        s.push_i64(m)
+        f.str(s)
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------- daily notes
+
+priv fn date(year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32) -> nosk.daily.Date {
+    nosk.daily.Date {
+        year: year.to_u64(), month: std.num.clamp(month.to_u64(), 1, 12), day: day.to_u64(),
+        weekday: weekday.to_u64() % 7, hour: hour.to_u64(), minute: minute.to_u64(),
+    }
+}
+
+@export("nosk_format_date")
+pub fn c_format_date(year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32, pattern: [u8], mut out: [u8]) -> i64 {
+    let .Some(p) = text(pattern) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.daily.format_date(date(year, month, day, weekday, hour, minute), p)), mut out)
+}
+
+/// 1 when `name` is written with `pattern`, else 0.
+@export("nosk_matches_pattern")
+pub fn c_matches_pattern(pattern: [u8], name: [u8]) -> i64 {
+    let .Some(p) = text(pattern) else { return BAD_UTF8 }
+    let .Some(n) = text(name) else { return BAD_UTF8 }
+    if nosk.daily.matches_pattern(p, n) { 1 } else { 0 }
+}
+
+/// Where daily notes live: fields [folder, format, template].
+@export("nosk_daily_detect")
+pub fn c_daily_detect(paths: [u8], folder: [u8], format: [u8], template: [u8], mut out: [u8]) -> i64 {
+    let .Some(ps) = read_fields(paths) else { return BAD_UTF8 }
+    let .Some(fo) = text(folder) else { return BAD_UTF8 }
+    let .Some(fm) = text(format) else { return BAD_UTF8 }
+    let .Some(tp) = text(template) else { return BAD_UTF8 }
+    let d = nosk.daily.detect(ps, nosk.daily.Config { folder: fo, format: fm, template: tp })
+    let f = Fields.new()
+    f.str(d.folder)
+    f.str(d.format)
+    f.str(d.template)
+    finish(f.buf.view_of(), mut out)
+}
+
+@export("nosk_daily_path")
+pub fn c_daily_path(year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32, folder: [u8], format: [u8], mut out: [u8]) -> i64 {
+    let .Some(fo) = text(folder) else { return BAD_UTF8 }
+    let .Some(fm) = text(format) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.daily.daily_path(date(year, month, day, weekday, hour, minute), fo, fm)), mut out)
+}
+
+@export("nosk_apply_template")
+pub fn c_apply_template(body: [u8], year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32, title: [u8], format: [u8], mut out: [u8]) -> i64 {
+    let .Some(t) = text(body) else { return BAD_UTF8 }
+    let .Some(ti) = text(title) else { return BAD_UTF8 }
+    let .Some(fm) = text(format) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.daily.apply_template(t, date(year, month, day, weekday, hour, minute), ti, fm)), mut out)
+}
+
+// ---------------------------------------------------------------- graph layout
+
+/// Little-endian u32s.
+priv fn read_u32s(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.len() / 4)
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        out.push(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+        at += 4
+    }
+    out
+}
+
+/// Little-endian f64s.
+priv fn read_f64s(b: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(b.len() / 8)
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let bits: u64 = 0
+        for k in 0..8 { bits |= b[at + k].to_u64() << (8 * k) }
+        out.push(std.f64.from_bits(bits))
+        at += 8
+    }
+    out
+}
+
+/// A layout (`nosk.layout.Layout`) of `count` nodes. `src` and `dst` are the edges' ends and
+/// `x`, `y` the starting positions (NaN: place it), as little-endian u32s and f64s. Returns a
+/// handle, 0 when out of memory. `alpha` is how hot it starts (1: from scratch).
+@export("nosk_layout_new")
+pub fn c_layout_new(count: u32, src: [u8], dst: [u8], x: [u8], y: [u8], alpha: f64) -> u64 {
+    let l = nosk.layout.Layout.new(count.to_u64(), read_u32s(src), read_u32s(dst), read_f64s(x), read_f64s(y), alpha)
+    match std.hot.try_box_new<nosk.layout.Layout>(l) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("nosk_layout_free")
+pub fn c_layout_free(handle: u64) {
+    if std.hot.try_box_take<nosk.layout.Layout>(handle) is .Some(l) { let _ = l }
+}
+
+/// Run `f` on the layout behind `handle` and put it back.
+priv fn with_layout(handle: u64, f: (mut nosk.layout.Layout) -> i64) -> i64 {
+    let .Some(l) = std.hot.try_box_take<nosk.layout.Layout>(handle) else { return BAD_HANDLE }
+    let r = f(mut l)
+    std.hot.box_put<nosk.layout.Layout>(handle, move l)
+    r
+}
+
+/// Run up to `ticks` steps, stopping early once it has settled: 1 if it has, else 0.
+@export("nosk_layout_tick")
+pub fn c_layout_tick(handle: u64, ticks: u32) -> i64 {
+    with_layout(handle) { l =>
+        for _ in 0..ticks.to_u64() {
+            if l.settled() { break }
+            l.tick()
+        }
+        if l.settled() { 1 } else { 0 }
+    }
+}
+
+/// Every position, as little-endian f32 pairs (x, y).
+@export("nosk_layout_positions")
+pub fn c_layout_positions(handle: u64, mut out: [u8]) -> i64 {
+    let buf = std.bytes.Bytes.new()
+    let r = with_layout(handle) { l =>
+        buf = std.bytes.Bytes.with_capacity(l.len() * 8)
+        for i in 0..l.len() {
+            buf.push_u32_le(std.f32.to_bits(l.x[i].to_f32()))
+            buf.push_u32_le(std.f32.to_bits(l.y[i].to_f32()))
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(buf.view_of(), mut out)
+}
+
+/// Hold node `i` at (`x`, `y`) (dragging it).
+@export("nosk_layout_pin")
+pub fn c_layout_pin(handle: u64, i: u32, x: f64, y: f64) -> i64 {
+    with_layout(handle) { l =>
+        l.pin(i.to_u64(), x, y)
+        0
+    }
+}
+
+@export("nosk_layout_unpin")
+pub fn c_layout_unpin(handle: u64, i: u32) -> i64 {
+    with_layout(handle) { l =>
+        l.unpin(i.to_u64())
+        0
+    }
+}
+
+/// Warm the layout to at least `alpha` and let it cool towards `target`.
+@export("nosk_layout_heat")
+pub fn c_layout_heat(handle: u64, alpha: f64, target: f64) -> i64 {
+    with_layout(handle) { l =>
+        l.heat(alpha, target)
+        0
+    }
+}

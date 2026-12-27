@@ -1,0 +1,301 @@
+// `nosk`: the desktop app. Starts the local server (or finds the one already running), opens
+// the app window, watches the vault folder for changes made outside nosk, and quits a few
+// minutes after the last window closes. See desktop/README.md.
+namespace desk
+
+priv const DEFAULT_PORT: u16 = 47213u16
+/// The page checks in every couple of seconds (once a minute when hidden); this long without a
+/// call means every window is closed.
+priv const IDLE_NS: u64 = 180_000_000_000
+
+priv struct Args {
+    folder: str = "",
+    window: bool = true,
+    port: u16 = DEFAULT_PORT,
+    app_dir: str = "",
+    help: bool = false,
+    version: bool = false,
+}
+
+/// Parses the arguments after the program's name.
+priv fn parse_args(argv: Vec<str>) -> Args fails { std.Malformed } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv.get(i) ?? ""
+        i += 1
+        match arg {
+            "--no-window" | "--serve" => a.window = false
+            "-h" | "--help" => a.help = true
+            "-V" | "--version" => a.version = true
+            "--port" => {
+                let n = argv.get(i) ?? ""
+                i += 1
+                let parsed = std.num.parse_u64(n) ?? 0
+                if parsed == 0 || parsed > 65535 { fail std.Malformed { at: 0 } }
+                a.port = parsed.to_u16()
+            }
+            "--app-dir" => {
+                a.app_dir = argv.get(i) ?? ""
+                i += 1
+            }
+            _ => {
+                if arg.starts_with("-") { fail std.Malformed { at: 0 } }
+                a.folder = arg
+            }
+        }
+    }
+    a
+}
+
+priv const HELP: str = "nosk: your notes, on this machine
+
+usage: nosk [FOLDER] [--no-window] [--port N] [--app-dir DIR]
+
+  FOLDER        open this folder as the vault (git mode when it's a git repository)
+  --no-window   run the server only and print its address
+  --port N      listen on 127.0.0.1:N (default 47213)
+  --app-dir DIR serve the web app from DIR (default: next to this program)
+
+Set NOSK_BROWSER to pick the browser that shows the window.
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try { run()? } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("nosk: ${std.sys.IoKind.message(kind)}: ${path}")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln(HELP)
+                2u8
+            }
+            conflict => {
+                std.sys.Stdio.eprintln("nosk: ${conflict}")
+                1u8
+            }
+        }
+    }
+}
+
+/// A line on stdout; a closed stdout isn't worth failing over.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") ?? ()
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.os.env(name) ?? ""
+    if v.len() > 0 { v } else { fallback.clone() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Where the web app's files are: --app-dir, $NOSK_APP_DIR, or installed next to the program.
+priv fn find_app_dir(given: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if given.len() > 0 { return std.sys.Fs.resolve(given) ?? given.clone() }
+    let env = std.os.env("NOSK_APP_DIR") ?? ""
+    if env.len() > 0 { return env }
+    let exe = std.sys.Process.self_path() ?? ""
+    let bin = desk.paths.dir_of(std.sys.Fs.resolve(exe) ?? exe)
+    let candidates: Vec<str> = ["${desk.paths.dir_of(bin)}/share/nosk/app", "${bin}/app", "${desk.paths.dir_of(bin)}/frontend"]
+    for c in candidates {
+        if exists("${c}/index.html") { return c.clone() }
+    }
+    ""
+}
+
+/// The key the launch URL carries, made once and kept in the state folder (mode 0700).
+priv fn load_token(state_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "${state_dir}/key"
+    // Missing or unreadable: make a new one.
+    let existing = std.sys.Fs.read_text(path) ?? ""
+    let trimmed = existing.trim().clone()
+    if trimmed.len() >= 32 { return trimmed }
+    let bytes = std.sys.Random.bytes(24) ?? fail std.sys.io(.Invalid, "random bytes")
+    let token = std.text.to_hex(bytes)
+    std.sys.Fs.write(path, std.bytes.of_str(token))?
+    token
+}
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if exists(path) { return }
+    std.sys.Fs.make_dir_all(desk.paths.dir_of(path))?
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+}
+
+@derive(std.Json, Copy)
+priv struct Running {
+    pid: u64,
+    port: u16,
+}
+
+/// The port of a nosk server already running for this user, if there is one.
+priv fn running(state_dir: str) -> Option<u16> needs { std.sys.Fs, std.sys.Process } {
+    let text = try { std.sys.Fs.read_text("${state_dir}/server.json")? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let info: Running = try { std.json.decode(text)? } catch { std.json.Bad { .. } => return .None }
+    if info.pid == std.sys.Process.pid().to_u64() { return .None }
+    let alive = try { std.sys.Process.kill(info.pid, 0)?; true } catch { std.os.Errno { .. } => false }
+    if !alive { return .None }
+    let comm = std.sys.Fs.read_text("/proc/${info.pid}/comm") ?? ""
+    if !comm.contains("nosk") { return .None }
+    .Some(info.port)
+}
+
+priv fn load_settings(path: str) -> desk.server.Settings needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return desk.server.Settings {}
+        std.Malformed { .. } => return desk.server.Settings {}
+    }
+    try { std.json.decode(text)? } catch { std.json.Bad { .. } => desk.server.Settings {} }
+}
+
+/// Listens on `first` or one of the nine ports after it.
+priv fn bind(first: u16) -> (u16, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    for attempt in 0..10u64 {
+        let n = first.to_u64() + attempt
+        if n > 65535 { break }
+        let p = n.to_u16()
+        let got = try http.listen(p)
+        match move got {
+            .Ok(fd) => return (p, move fd)
+            .Err(_) => {}
+        }
+    }
+    fail std.sys.io(.Invalid, "127.0.0.1:${first}")
+}
+
+priv fn run() -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    let args = parse_args(std.os.args())?
+    if args.help {
+        std.sys.Stdio.write_out(HELP)?
+        return 0u8
+    }
+    if args.version {
+        say("nosk 0.1.0")
+        return 0u8
+    }
+    let home = env_or("HOME", "/")
+    let config_dir = "${env_or("XDG_CONFIG_HOME", "${home}/.config")}/nosk"
+    let state_dir = "${env_or("XDG_STATE_HOME", "${home}/.local/state")}/nosk"
+    let data_dir = "${env_or("XDG_DATA_HOME", "${home}/.local/share")}/nosk"
+    make_private_dir(state_dir)?
+    let token = load_token(state_dir)?
+
+    // Already running: just open another window onto it.
+    if running(state_dir) is .Some(port) {
+        let url = "http://127.0.0.1:${port}/open?key=${token}"
+        if args.folder.len() > 0 {
+            std.sys.Stdio.eprintln("nosk is already running; switch vaults from its settings.")
+        }
+        if args.window && desk.browser.open(url, data_dir) { return 0u8 }
+        say("nosk is running at ${url}")
+        return 0u8
+    }
+
+    let app_dir = find_app_dir(args.app_dir)
+    if app_dir.len() == 0 {
+        std.sys.Stdio.eprintln("nosk: can't find the app's files. Reinstall nosk, or pass --app-dir path/to/nosk/frontend.")
+        return 1u8
+    }
+    let config_path = "${config_dir}/desktop.json"
+    let state = desk.server.State {
+        app_dir,
+        token: token.clone(),
+        port: args.port,
+        home: home.clone(),
+        config_path: config_path.clone(),
+        settings: load_settings(config_path),
+        index: Map.new(),
+        last_seen: std.sys.Clock.now(),
+    }
+    // Open the folder asked for, or the last vault, so the window starts on your notes.
+    let wanted = if args.folder.len() > 0 { args.folder.clone() } else { state.settings.last.clone() }
+    if wanted.len() > 0 {
+        let path = desk.server.expand(state, wanted)
+        let mode = if desk.git.is_repo(path) { "git" } else { "folder" }
+        let remembered = state.settings.vaults.find { v => v.path == path }
+        let chosen = if args.folder.len() == 0 && remembered is .Some(v) { v.mode.clone() } else { mode }
+        let opened = try { desk.server.open_vault(mut state, path, chosen, false)?; true } catch {
+            desk.vault.Refused { reason } => {
+                std.sys.Stdio.eprintln("nosk: ${reason}")
+                false
+            }
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("nosk: ${std.sys.IoKind.message(kind)}: ${p}")
+                false
+            }
+        }
+        if !opened && args.folder.len() > 0 { return 1u8 }
+    }
+
+    // Our port, or the next free one.
+    let (port, listener) = try { bind(args.port)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("nosk: ports ${args.port}-${args.port.to_u64() + 9} are all taken. Try --port.")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close(move listener) ?? ()
+    state.port = port
+    let marker = "${state_dir}/server.json"
+    std.sys.Fs.write(marker, std.bytes.of_str(std.json.encode(Running { pid: std.sys.Process.pid().to_u64(), port })))?
+    defer { std.sys.Fs.remove(marker) ?? () }
+
+    let url = "http://127.0.0.1:${port}/open?key=${token}"
+    let shown = state.root.clone()
+    let shared = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex(move shared)
+    let for_app = std.sync.Shared.share(shared)
+    defer std.sync.Shared.release_mutex(move for_app)
+    if args.window && !desk.browser.open(url, data_dir) {
+        std.sys.Stdio.eprintln("nosk: no browser found to open the window. Install Chrome or Chromium, or open the address below.")
+    }
+    say("nosk is running at ${url}")
+    if shown.len() > 0 { say("vault: ${shown}") }
+
+    let watcher = watch.Watch.open(watch.Config { ignore: [".git", "node_modules", ".trash"], coalesce_ms: 100u64, gitignore: false })?
+    defer watch.Watch.close(move watcher)
+    let attached: Vec<str> = []
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let options = http.ServeOptions { tick_ms: .Some(250u64), config: http.Config { max_body: 512u64 * 1024u64 * 1024u64 } }
+    provide { desk.server.App.Desk(for_app) } {
+        http.serve_on(listener, options, { _ =>
+            std.sync.Shared.with_mutex(shared, { mut s =>
+                if s.watch_root.len() > 0 && !attached.contains(s.watch_root) {
+                    let _ = watcher.attach(s.watch_root)
+                    attached.push(s.watch_root.clone())
+                }
+                let n = try { watcher.next_batch(mut batch, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n > 0 && s.root.len() > 0 {
+                    let prefix = "${s.root}/"
+                    for e in batch {
+                        if e.path.starts_with(prefix) {
+                            let rel = e.path[prefix.len()..e.path.len()].clone()
+                            if desk.paths.clean(rel) is .Some(clean) { desk.server.touch(mut s, clean) }
+                        }
+                    }
+                }
+                batch.clear()
+                if watcher.take_overflow(mut lost) > 0 && s.root.len() > 0 { desk.server.reindex(mut s) }
+                lost.clear()
+                if std.sys.Clock.now() - s.last_seen > IDLE_NS {
+                    // Every window is closed. Don't leave edits only on this machine.
+                    if s.mode == "git" && desk.git.info(s.root).dirty > 0 {
+                        let _ = desk.git.sync(s.root, [], "")
+                    }
+                    http.TickAction.Stop
+                } else {
+                    http.TickAction.Continue
+                }
+            })
+        })?
+    }
+    0u8
+}

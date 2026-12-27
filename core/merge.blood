@@ -1,0 +1,107 @@
+namespace nosk.merge
+
+// Three-way merge of text files, line by line (diff3). Used when a note was edited in nosk and,
+// meanwhile, someone (usually Obsidian) pushed a different version of it.
+
+/// Matching lines between `a` and `b`: `m[i]` is the index in `b` of `a[i]`, or -1.
+/// The equal runs of `diff.diff_lines`, which skips common edges and bounds its search, so a
+/// big note costs no n-by-m table.
+pub fn match_lines(a: Vec<str>, b: Vec<str>) -> Vec<i64> {
+    let matched: Vec<i64> = Vec.filled(a.len(), -1)
+    for e in diff.diff_lines(line_bytes(a), line_bytes(b)) {
+        if e.op is .Equal {
+            for k in 0..e.a_len { matched[e.a_start + k] = (e.b_start + k).to_i64() }
+        }
+    }
+    matched
+}
+
+/// Every line with a newline after it, so the last line compares like the others.
+priv fn line_bytes(lines: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for line in lines {
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// The result of `merge3`: the merged text and how many chunks both sides changed differently.
+@derive(Eq, Show)
+pub struct Merged {
+    pub text: str
+    pub conflicts: u64
+}
+
+/// `x[xs..xe]` equals `y[ys..ye]`, line for line.
+priv fn same(x: Vec<str>, xs: u64, xe: u64, y: Vec<str>, ys: u64, ye: u64) -> bool {
+    if xe - xs != ye - ys { return false }
+    for k in 0..(xe - xs) {
+        if x[xs + k] != y[ys + k] { return false }
+    }
+    true
+}
+
+priv fn push_range(mut out: Vec<str>, from: Vec<str>, start: u64, end: u64) {
+    for k in start..end { out.push(from[k].clone()) }
+}
+
+/// Merge `ours` and `theirs`, both edited from `base`. Changes to different lines from both
+/// sides are combined; where both sides changed the same lines differently, ours is kept and
+/// `conflicts` counts how often that happened.
+pub fn merge3(base: str, ours: str, theirs: str) -> Merged {
+    if ours == theirs { return Merged { text: ours.clone(), conflicts: 0 } }
+    if base == ours { return Merged { text: theirs.clone(), conflicts: 0 } }
+    if base == theirs { return Merged { text: ours.clone(), conflicts: 0 } }
+    let o = base.split("\n")
+    let a = ours.split("\n")
+    let b = theirs.split("\n")
+    let to_a = match_lines(o, a)
+    let to_b = match_lines(o, b)
+    let out: Vec<str> = []
+    let conflicts: u64 = 0
+    let i: u64 = 0
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while i < o.len() || ai < a.len() || bi < b.len() {
+        // Stable run: the same base line sits at the expected place on both sides.
+        if i < o.len() && to_a[i] == ai.to_i64() && to_b[i] == bi.to_i64() {
+            out.push(o[i].clone())
+            i += 1
+            ai += 1
+            bi += 1
+            continue
+        }
+        // Unstable chunk: up to the next base line both sides still have.
+        let j = i
+        while j < o.len() && (to_a[j] < ai.to_i64() || to_b[j] < bi.to_i64()) { j += 1 }
+        let end_a = if j < o.len() { to_a[j].to_u64() } else { a.len() }
+        let end_b = if j < o.len() { to_b[j].to_u64() } else { b.len() }
+        if same(a, ai, end_a, o, i, j) {
+            push_range(mut out, b, bi, end_b)
+        } else if same(b, bi, end_b, o, i, j) || same(a, ai, end_a, b, bi, end_b) {
+            push_range(mut out, a, ai, end_a)
+        } else {
+            push_range(mut out, a, ai, end_a)
+            conflicts += 1
+        }
+        i = j
+        ai = end_a
+        bi = end_b
+    }
+    Merged { text: std.text.join(out, "\n"), conflicts }
+}
+
+/// The sha git gives a file with this content: SHA-1 of "blob <bytes>\0<content>", in hex.
+pub fn git_blob_sha(content: [u8]) -> str {
+    let header = std.bytes.Bytes.new()
+    header.push_str("blob ")
+    header.push_u64(content.len())
+    header.push_byte(0)
+    let h = std.crypto.Sha1.new()
+    h.update(header.view_of())
+    h.update(content)
+    let digest: Vec<u8> = []
+    for byte in h.finish() { digest.push(byte) }
+    std.text.to_hex(digest)
+}

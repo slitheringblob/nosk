@@ -1,0 +1,229 @@
+namespace nosk.search
+
+// Search over the device's copy of the vault. Everything is local: a few MB of markdown is small
+// enough to scan on every keystroke.
+
+/// A full-text hit: the note, its name and a snippet with the first match marked.
+@derive(Eq, Show)
+pub struct Hit {
+    pub path: str
+    pub name: str
+    /// HTML: escaped text with <mark>s.
+    pub snippet: str
+}
+
+/// Order like the browser's `localeCompare` for names: case-insensitive, lowercase first on ties.
+pub fn locale_cmp(a: str, b: str) -> Ordering {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    match la.cmp(lb) {
+        .Equal => b.cmp(a)
+        other => other
+    }
+}
+
+/// `s` split on whitespace, lowercased, empty parts dropped.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(std.text.lower(s.trim())) {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Files whose name or path matches, best first (the quick switcher). Config files never show.
+pub fn files(mut v: nosk.vault.Vault, query: str, limit: u64) -> Vec<str> {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return [] }
+    let ws = words(q)
+    // (score, path length, index)
+    let scored: Vec<(u64, u64, u64)> = []
+    let all = v.files()
+    for i in 0..all.len() {
+        let f = all[i]
+        if f.kind == .Config { continue }
+        let path = std.text.lower(f.path)
+        if !ws.all({ w => path.contains(w) }) { continue }
+        let name = std.text.lower(nosk.links.display_name(f.path))
+        let score: u64 = if name == q { 0 } else if name.starts_with(q) { 1 } else if name.contains(q) { 2 } else { 3 }
+        scored.push((score, f.path.len(), i))
+    }
+    scored.sort()
+    let out: Vec<str> = []
+    for s in scored {
+        if out.len() >= limit { break }
+        out.push(all[s.2].path.clone())
+    }
+    out
+}
+
+/// Notes containing every term (in the title, path, body or tags); `#tag` terms match tags only.
+/// Title hits rank first, then how often the terms appear.
+pub fn full_text(mut v: nosk.vault.Vault, query: str, limit: u64) -> Vec<Hit> {
+    let terms = words(query)
+    if terms.is_empty() { return [] }
+    let tag_terms: Vec<str> = []
+    let text_terms: Vec<str> = []
+    for t in terms {
+        if t.starts_with("#") {
+            if t.len() > 1 { tag_terms.push(t[1..].clone()) }
+        } else {
+            text_terms.push(t.clone())
+        }
+    }
+    v.ready()
+    let docs = v.docs()
+    // (score, index)
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..docs.len() {
+        let doc = docs[i]
+        if !has_tags(doc.tags, tag_terms) { continue }
+        let score: u64 = 0
+        let ok = for term in text_terms {
+            let in_name = doc.lower_name.contains(term)
+            let count = std.text.count(doc.lower_body, term)
+            if !in_name && count == 0 && !doc.lower_path.contains(term) { break false }
+            score += (if in_name { 20 } else { 0 }) + std.num.min(count, 10)
+        } else {
+            true
+        }
+        if ok { hits.push((score, i)) }
+    }
+    hits.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => locale_cmp(docs[a.1].path, docs[b.1].path)
+            other => other
+        }
+    }
+    let out: Vec<Hit> = []
+    for h in hits {
+        if out.len() >= limit { break }
+        let doc = docs[h.1]
+        out.push(Hit { path: doc.path.clone(), name: doc.name.clone(), snippet: snippet(doc, text_terms) })
+    }
+    out
+}
+
+/// Every tag term is a tag of the note, or a parent of one ("a" matches "a/b").
+priv fn has_tags(tags: Vec<str>, wanted: Vec<str>) -> bool {
+    for want in wanted {
+        let nested = "$want/"
+        if !tags.any({ t => t == want || t.starts_with(nested) }) { return false }
+    }
+    true
+}
+
+/// Where `term` (lowercase) first appears in the note's body.
+priv fn find_in_body(doc: nosk.vault.Doc, term: str) -> Option<u64> {
+    if doc.lower_body.len() == doc.body.len() {
+        return .Some(doc.lower_body.find(term) catch { NotFound => return .None })
+    }
+    .Some(std.text.find_fold_from(doc.body, term, 0) catch { NotFound => return .None })
+}
+
+/// `s` with every run of whitespace turned into one space.
+pub fn squash_space(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    let in_space = false
+    while i < s.len() {
+        if nosk.highlight.is_space_at(s, i) {
+            if !in_space { out.push(" ") }
+            in_space = true
+            i += std.text.scalar_len(s.byte(i))
+            continue
+        }
+        in_space = false
+        let w = std.text.scalar_len(s.byte(i))
+        out.push(s[i..i + w])
+        i += w
+    }
+    out
+}
+
+/// Around the first hit: 50 bytes before and 90 after, with the terms marked.
+pub fn snippet(doc: nosk.vault.Doc, terms: Vec<str>) -> str {
+    let at = std.u64.MAX
+    for t in terms {
+        if find_in_body(doc, t) is .Some(i) { at = std.num.min(at, i) }
+    }
+    let body = doc.body
+    if at == std.u64.MAX {
+        let end = body.floor_char_boundary(std.num.min(120, body.len()))
+        return mark_terms(squash_space(body[..end]), terms)
+    }
+    let start = body.floor_char_boundary(if at > 50 { at - 50 } else { 0 })
+    let end = body.floor_char_boundary(std.num.min(at + 90, body.len()))
+    let text = if start > 0 { "…" } else { "" }
+    text.push(squash_space(body[start..end]))
+    text.push("…")
+    mark_terms(text, terms)
+}
+
+/// `text` escaped as HTML, with every case-insensitive occurrence of a term in <mark>.
+pub fn mark_terms(text: str, terms: Vec<str>) -> str {
+    let safe = nosk.text.escape_html(text)
+    if terms.is_empty() { return safe }
+    let pats: Vec<str> = []
+    for t in terms { pats.push(nosk.text.escape_html(t)) }
+    let lower = std.text.lower(safe)
+    let aligned = lower.len() == safe.len()
+    let out = std.text.with_capacity(safe.len() + 16)
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < safe.len() {
+        let hit: u64 = 0
+        for p in pats {
+            let n = p.len()
+            if n == 0 || i + n > safe.len() || !safe.is_char_boundary(i + n) { continue }
+            let same = if aligned { lower.matches_at(i, p) } else { std.text.lower(safe[i..i + n]) == p }
+            if same {
+                hit = n
+                break
+            }
+        }
+        if hit > 0 {
+            out.push(safe[plain..i])
+            out.push("<mark>")
+            out.push(safe[i..i + hit])
+            out.push("</mark>")
+            i += hit
+            plain = i
+            continue
+        }
+        i += std.text.scalar_len(safe.byte(i))
+    }
+    out.push(safe[plain..])
+    out
+}
+
+/// Every tag with its note count, most used first.
+pub fn tags(mut v: nosk.vault.Vault) -> Vec<(str, u64)> {
+    v.ready()
+    let counts: Map<str, u64> = Map.new()
+    for doc in v.docs() {
+        for t in doc.tags {
+            let n = counts.get_cloned(t) ?? 0
+            counts.insert(t.clone(), n + 1)
+        }
+    }
+    let out = counts.into_entries()
+    out.sort_by { a, b =>
+        match b.1.cmp(a.1) {
+            .Equal => locale_cmp(a.0, b.0)
+            other => other
+        }
+    }
+    out
+}
+
+/// Notes that link to `path` (backlinks), as (path, name), by name.
+pub fn backlinks(mut v: nosk.vault.Vault, path: str) -> Vec<(str, str)> {
+    v.ready_links()
+    let out: Vec<(str, str)> = []
+    for doc in v.docs() {
+        if doc.path != path && doc.targets.contains(path) { out.push((doc.path.clone(), doc.name.clone())) }
+    }
+    out.sort_by { a, b => locale_cmp(a.1, b.1) }
+    out
+}

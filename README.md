@@ -25,7 +25,13 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   and writing; edits sync when you're back.
 - **Reads Obsidian's syntax too.** Wikilinks and aliases, embedded notes and images, callouts,
   tasks (including custom states), tags, highlights, math, code, properties and backlinks.
+- **Read and annotate PDFs.** PDFs open in a reader with find, zoom and dark pages. Select text
+  to highlight it or add a comment; every highlight is listed beside the pages. Link to a page
+  with `[[paper.pdf#page=3]]`, or show it in a note with `![[paper.pdf#page=3]]`.
 - **Find anything.** Jump to a note with `⌘O`, search every word with `/`, filter by `#tag`.
+- **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,
+  attachments and unresolved links if you want them; drag, zoom, pinch, search, click to open.
+  `Alt+L` shows the open note's neighbourhood beside it. Thousands of notes stay smooth.
 - **Your folders, as they are.** The sidebar mirrors the repo's folders, with a filter that
   matches as you type.
 - **Private by design.** Your token stays in your browser and only ever talks to
@@ -45,6 +51,36 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
 
 <p align="center"><img src="docs/phone.png" alt="nosk on a phone, editing a note" width="300"></p>
 
+## PDF highlights are notes
+
+Highlights and comments on `Papers/paper.pdf` are saved in `Papers/paper.pdf.annotations.md`, a
+plain note next to it. (The name keeps the `.pdf`, so `[[paper.pdf]]` still means only the PDF.)
+They sync like any note, show up in search and backlinks, read fine in Obsidian, and move with the
+PDF when you rename it. Each highlight is a callout in the format the Obsidian PDF++ plugin uses,
+so PDF++ draws them too:
+
+```markdown
+> [!PDF|yellow] [[paper.pdf#page=3&selection=4,0,6,12&color=yellow|p. 3]]
+> > The quoted text.
+>
+> Your comment, in markdown.
+```
+
+`selection=` marks the passage (text items and character offsets on that page). If it no longer
+fits the page, nosk finds the quote instead. Edit the note by hand as you like: everything else in
+it is left alone, and a highlight nosk can't place is still listed, never lost.
+
+## On your desktop
+
+nosk also runs as a desktop app on Linux: it opens a folder on your disk in its own window, with
+no GitHub needed. Keep the folder local, or make it a git repo and nosk commits and syncs it as you
+write. See [desktop/README.md](desktop/README.md).
+
+```bash
+sudo apt install ./nosk_0.1.0_amd64.deb     # or: desktop/install.sh, no root
+nosk ~/notes
+```
+
 ## Get started
 
 1. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new)
@@ -59,9 +95,14 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
 
 ## Run it yourself
 
-nosk is a static site with no build step.
+nosk is a static site with no build step. Its logic lives in a [Blood](https://github.com/anomalyco/blood)
+core (`core/`), compiled to `frontend/nosk.wasm` and committed with the site.
 
 ```bash
 cd frontend && python3 -m http.server 3000   # open http://localhost:3000
 cd frontend && npm install && npm test        # tests
+cd core && blood test                         # the core's tests
+cd frontend && npm run core                   # rebuild nosk.wasm after changing core/
+cd desktop && blood test && blood build . --release -o build/nosk   # the desktop app
+desktop/package.sh                            # .deb and tarball in desktop/dist/
 ```

@@ -1,0 +1,359 @@
+// Git mode: the vault folder is a git work tree. Syncing commits what changed, fetches, merges
+// and pushes with the system `git`, so it uses the same login (SSH key, credential helper) as the
+// user's terminal. Overlapping edits follow nosk's rule everywhere: your version is kept and the
+// other one is saved next to it as a conflict copy, so a sync never stops on a conflict.
+namespace desk.git
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Info {
+    pub repo: bool = false,
+    pub branch: str = "",
+    pub upstream: str = "",
+    pub head: str = "",
+    pub ahead: u64 = 0,
+    pub behind: u64 = 0,
+    /// Files changed in the work tree and not committed yet.
+    pub dirty: u64 = 0,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Conflict {
+    pub path: str,
+    /// Where the other version went ("" when nothing was copied).
+    pub copy: str = "",
+    /// "local" when your version stayed at `path`, "remote" when the other side's did.
+    pub kept: str,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Synced {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub committed: bool = false,
+    pub pushed: bool = false,
+    /// Files the sync changed on disk (what a merge brought in).
+    pub changed: Vec<str> = [],
+    pub conflicts: Vec<Conflict> = [],
+    pub info: Info = Info {},
+}
+
+/// A git failure worth showing: the command and what git said.
+@derive(std.Show, std.Eq)
+pub struct Failed {
+    pub message: str,
+}
+
+priv const QUICK_NS: u64 = 30_000_000_000
+priv const NETWORK_NS: u64 = 120_000_000_000
+
+/// Runs `git -C root args...`. Never prompts for a password: without a saved login it fails.
+pub fn run(root: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let all: Vec<str> = ["-C", root.clone(), "-c", "core.quotepath=off"]
+    for a in args { all.push(a.clone()) }
+    let env: Vec<str> = []
+    for entry in std.os.environ_bytes() {
+        let line = std.text.from_utf8_lossy(entry.view_of())
+        if !line.starts_with("GIT_TERMINAL_PROMPT=") && !line.starts_with("LANG=") && !line.starts_with("LC_ALL=") { env.push(line) }
+    }
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("LC_ALL=C")
+    std.sys.Process.run_status(std.sys.Command { args: all, env: .Some(env), timeout_ns, ..std.sys.command("git") })?
+}
+
+priv fn ok(out: std.sys.Output) -> bool {
+    out.status is .Code { code: 0 }
+}
+
+/// Runs git and fails with its message unless it exits 0.
+priv fn must(root: str, args: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Failed } {
+    let out = run(root, args, timeout_ns)?
+    if !ok(out) {
+        let said = out.stderr.trim()
+        let msg = if said.len() > 0 { said.clone() } else { out.stdout.trim().clone() }
+        fail Failed { message: "git ${args.get(0) ?? ""}: ${msg}" }
+    }
+    out.stdout
+}
+
+/// The first line of a successful git command, or "" when it failed.
+priv fn line(root: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
+    let out = try { run(root, args, QUICK_NS)? } catch { std.sys.IoError { .. } => return "" }
+    if !ok(out) { return "" }
+    let text = out.stdout.trim()
+    let end = text.find("\n") ?? text.len()
+    text[0..end].clone()
+}
+
+priv fn count(root: str, range: str) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let n = line(root, ["rev-list", "--count", range.clone()])
+    std.num.parse_u64(n) ?? 0
+}
+
+/// Whether `root` is inside a git work tree.
+pub fn is_repo(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    line(root, ["rev-parse", "--is-inside-work-tree"]) == "true"
+}
+
+/// Where the repository stands: branch, upstream, and how far apart they are.
+pub fn info(root: str) -> Info needs { std.sys.Process, std.sys.Env } {
+    if !is_repo(root) { return Info {} }
+    let upstream = line(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    let has_up = upstream.len() > 0
+    Info {
+        repo: true,
+        branch: line(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
+        head: line(root, ["rev-parse", "--short", "HEAD"]),
+        ahead: if has_up { count(root, "@{u}..HEAD") } else { 0 },
+        behind: if has_up { count(root, "HEAD..@{u}") } else { 0 },
+        dirty: status(root).len(),
+        upstream,
+    }
+}
+
+/// One line of `git status --porcelain -z`: the two-letter code and the path.
+@derive(std.Show, std.Eq)
+pub struct Change {
+    pub code: str,
+    pub path: str,
+    /// The old path of a rename ("" otherwise).
+    pub from: str = "",
+}
+
+/// What changed in the work tree, with untracked files listed one by one.
+pub fn status(root: str) -> Vec<Change> needs { std.sys.Process, std.sys.Env } {
+    let out = try { run(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], QUICK_NS)? } catch { std.sys.IoError { .. } => return [] }
+    if !ok(out) { return [] }
+    parse_status(out.stdout)
+}
+
+/// Parses `git status --porcelain=v1 -z`. A rename's entry is followed by its old path.
+pub fn parse_status(text: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let parts: Vec<str> = text.split("\u{0}").map { p => p.clone() }
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts.get(i) ?? ""
+        i += 1
+        if p.len() < 4 { continue }
+        let code = p[0..2].clone()
+        let path = p[3..p.len()].clone()
+        if code.starts_with("R") || code.starts_with("C") {
+            let from = parts.get(i) ?? ""
+            i += 1
+            out.push(Change { code, path, from })
+        } else {
+            out.push(Change { code, path })
+        }
+    }
+    out
+}
+
+/// A commit message in the browser app's style: "nosk: edit Notes/Plan.md", or a count and a
+/// list for several files.
+pub fn message(changes: Vec<Change>) -> str {
+    let lines: Vec<str> = []
+    for c in changes {
+        let x = c.code.byte(0)
+        let y = c.code.byte(1)
+        if c.from.len() > 0 {
+            lines.push("move ${c.from} → ${c.path}")
+        } else if x == 0x44u8 || y == 0x44u8 {
+            lines.push("delete ${c.path}")
+        } else if c.code == "??" || x == 0x41u8 {
+            lines.push("add ${c.path}")
+        } else {
+            lines.push("edit ${c.path}")
+        }
+    }
+    if lines.len() == 1 { return "nosk: ${lines.get(0) ?? ""}" }
+    let out = "nosk: update ${lines.len()} files\n"
+    for l in lines {
+        out.push("\n")
+        out.push(l)
+    }
+    out
+}
+
+/// Commits everything in the work tree except `held` (new notes nobody has written in yet).
+/// Returns whether a commit was made.
+pub fn commit(root: str, held: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Failed } {
+    let changes = status(root).filter { c => !held.contains(c.path) }
+    if changes.len() == 0 { return false }
+    let _ = must(root, ["add", "-A", "--", "."], QUICK_NS)?
+    for path in held {
+        let _ = run(root, ["reset", "-q", "--", path.clone()], QUICK_NS)?
+    }
+    let staged = line(root, ["diff", "--cached", "--name-only"])
+    if staged.len() == 0 { return false }
+    let args: Vec<str> = []
+    if line(root, ["config", "user.email"]).len() == 0 {
+        // No identity configured: commit as nosk rather than fail every sync.
+        args.push("-c")
+        args.push("user.name=nosk")
+        args.push("-c")
+        args.push("user.email=nosk@localhost")
+    }
+    args.push("commit")
+    args.push("-q")
+    args.push("-m")
+    args.push(message(changes))
+    let _ = must(root, args, QUICK_NS)?
+    true
+}
+
+/// Commit, fetch, merge and push. `stamp` names conflict copies ("2026-11-21 14.05").
+pub fn sync(root: str, held: Vec<str>, stamp: str) -> Synced needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    try { sync_steps(root, held, stamp)? } catch {
+        Failed { message } => Synced { error: message, info: info(root) }
+        std.sys.IoError { path, kind } => Synced { error: "${std.sys.IoKind.message(kind)}: ${path}", info: info(root) }
+    }
+}
+
+priv fn sync_steps(root: str, held: Vec<str>, stamp: str) -> Synced needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Failed } {
+    if !is_repo(root) { fail Failed { message: "This folder isn't a git repository." } }
+    let before = line(root, ["rev-parse", "HEAD"])
+    let committed = commit(root, held)?
+    let upstream = line(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if upstream.len() == 0 {
+        let first_remote = line(root, ["remote"])
+        if first_remote.len() == 0 || line(root, ["rev-parse", "HEAD"]).len() == 0 {
+            // A local repository: history, but nowhere to push.
+            return Synced { ok: true, committed, info: info(root) }
+        }
+        // A remote but no upstream yet (a clone of an empty repository): publish this branch.
+        let _ = must(root, ["push", "-q", "-u", first_remote, "HEAD"], NETWORK_NS)?
+        return Synced { ok: true, committed, pushed: true, info: info(root) }
+    }
+    let remote = upstream[0..(upstream.find("/") ?? upstream.len())].clone()
+    let conflicts: Vec<Conflict> = []
+    let pushed = false
+    for _attempt in 0..3u64 {
+        let _ = must(root, ["fetch", "-q", remote.clone()], NETWORK_NS)?
+        if count(root, "HEAD..@{u}") > 0 {
+            if count(root, "@{u}..HEAD") == 0 {
+                let _ = must(root, ["merge", "--ff-only", "-q", "@{u}"], QUICK_NS)?
+            } else {
+                for c in move merge(root, stamp)? { conflicts.push(move c) }
+            }
+        }
+        if count(root, "@{u}..HEAD") == 0 { break }
+        let out = run(root, ["push", "-q", remote.clone(), "HEAD"], NETWORK_NS)?
+        if ok(out) {
+            pushed = true
+            break
+        }
+        // Rejected because the remote moved on: fetch and merge again. Anything else is final.
+        let said = out.stderr
+        if !(said.contains("fetch first") || said.contains("non-fast-forward") || said.contains("rejected")) {
+            fail Failed { message: "git push: ${said.trim()}" }
+        }
+    }
+    let after = line(root, ["rev-parse", "HEAD"])
+    let changed: Vec<str> = []
+    if before.len() > 0 && after.len() > 0 && before != after {
+        let out = run(root, ["diff", "--name-only", "-z", before, after], QUICK_NS)?
+        if ok(out) {
+            for p in out.stdout.split("\u{0}") {
+                if p.len() > 0 { changed.push(p.clone()) }
+            }
+        }
+    }
+    for c in conflicts {
+        if c.copy.len() > 0 && !changed.contains(c.copy) { changed.push(c.copy.clone()) }
+    }
+    Synced { ok: true, committed, pushed, changed, conflicts, info: info(root) }
+}
+
+/// Merges the upstream branch. Where both sides changed the same lines, your side wins and the
+/// other side's file is saved as a conflict copy; a file deleted on one side and changed on the
+/// other keeps the changed version.
+priv fn merge(root: str, stamp: str) -> Vec<Conflict> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let ident: Vec<str> = []
+    if line(root, ["config", "user.email"]).len() == 0 {
+        ident.push("-c")
+        ident.push("user.name=nosk")
+        ident.push("-c")
+        ident.push("user.email=nosk@localhost")
+    }
+    let args = ident.clone()
+    for a in ["merge", "--no-edit", "-q", "@{u}"] { args.push(a.clone()) }
+    let out = run(root, args, QUICK_NS)?
+    if ok(out) { return [] }
+    let unmerged = run(root, ["diff", "--name-only", "--diff-filter=U", "-z"], QUICK_NS)?
+    let paths: Vec<str> = []
+    for p in unmerged.stdout.split("\u{0}") {
+        if p.len() > 0 { paths.push(p.clone()) }
+    }
+    if paths.len() == 0 {
+        let _ = run(root, ["merge", "--abort"], QUICK_NS)?
+        fail Failed { message: "git merge: ${out.stderr.trim()}" }
+    }
+    let conflicts: Vec<Conflict> = []
+    for path in paths {
+        let resolved = try { resolve(root, path, stamp)? } catch {
+            Failed { message } => {
+                let _ = run(root, ["merge", "--abort"], QUICK_NS)?
+                fail Failed { message }
+            }
+            std.sys.IoError { path: p, kind } => {
+                let _ = run(root, ["merge", "--abort"], QUICK_NS)?
+                fail std.sys.IoError { path: p, kind }
+            }
+        }
+        conflicts.push(resolved)
+    }
+    let commit_args = ident.clone()
+    for a in ["commit", "--no-edit", "-q"] { commit_args.push(a.clone()) }
+    let _ = must(root, commit_args, QUICK_NS)?
+    conflicts
+}
+
+/// Settles one conflicted file and stages the result.
+priv fn resolve(root: str, path: str, stamp: str) -> Conflict needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Failed } {
+    // One temporary file per stage that exists: "base ours theirs\tpath", "." for a missing one.
+    let listed = must(root, ["checkout-index", "--stage=all", "--temp", "--", path.clone()], QUICK_NS)?
+    let tab = listed.find("\t") ?? 0
+    let head = listed[0..tab].clone()
+    let names: Vec<str> = []
+    for n in head.split(" ") { names.push(n.clone()) }
+    let base = names.get(0) ?? "."
+    let ours = names.get(1) ?? "."
+    let theirs = names.get(2) ?? "."
+    let full = desk.paths.join(root, path)
+    if ours == "." {
+        // Deleted here, changed there: keep their version.
+        std.sys.Fs.rename(desk.paths.join(root, theirs), full)?
+        drop_temp(desk.paths.join(root, base))
+        let _ = must(root, ["add", "--", path.clone()], QUICK_NS)?
+        return Conflict { path: path.clone(), kept: "remote" }
+    }
+    if theirs == "." {
+        // Changed here, deleted there: keep ours.
+        std.sys.Fs.rename(desk.paths.join(root, ours), full)?
+        drop_temp(desk.paths.join(root, base))
+        let _ = must(root, ["add", "--", path.clone()], QUICK_NS)?
+        return Conflict { path: path.clone(), kept: "local" }
+    }
+    let copy = desk.paths.conflict_path(path, stamp)
+    if base != "." && desk.paths.has_text(desk.paths.kind_of(path)) {
+        // Merge what doesn't overlap; where it does, ours wins.
+        let _ = run(root, ["merge-file", "--ours", "-q", desk.paths.join(root, ours), desk.paths.join(root, base), desk.paths.join(root, theirs)], QUICK_NS)?
+    }
+    std.sys.Fs.rename(desk.paths.join(root, ours), full)?
+    std.sys.Fs.rename(desk.paths.join(root, theirs), desk.paths.join(root, copy))?
+    drop_temp(desk.paths.join(root, base))
+    let _ = must(root, ["add", "--", path.clone(), copy.clone()], QUICK_NS)?
+    Conflict { path: path.clone(), copy, kept: "local" }
+}
+
+priv fn drop_temp(full: str) needs { std.sys.Fs } {
+    if full.ends_with("/.") { return }
+    // A leftover temporary file is harmless; the merge result matters.
+    std.sys.Fs.remove(full) ?? ()
+}
+
+/// Clones `url` into `dest`, an absolute path that must not exist yet (git makes the folders
+/// above it).
+pub fn clone(url: str, dest: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Failed } {
+    let _ = must("/", ["clone", "-q", "--", url.clone(), dest.clone()], NETWORK_NS)?
+}

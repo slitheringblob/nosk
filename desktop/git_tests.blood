@@ -1,0 +1,135 @@
+namespace desk.git
+
+priv fn sh(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Failed } {
+    let _ = must(root, args, QUICK_NS)?
+}
+
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, desk.vault.Refused } {
+    let _ = desk.vault.write(root, path, std.bytes.of_str(text))?
+}
+
+priv fn get(root: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, desk.vault.Refused } {
+    std.text.from_utf8_lossy(desk.vault.read(root, path)?.view_of())
+}
+
+/// A bare remote and two clones of it, `a` and `b`, with one shared note.
+priv fn setup(name: str) -> (str, str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Failed, desk.vault.Refused } {
+    let top = "/tmp/nosk-git-test-${name}-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(top)?
+    let remote = "${top}/remote.git"
+    sh(top, ["init", "-q", "--bare", "-b", "main", remote.clone()])?
+    let a = "${top}/a"
+    let b = "${top}/b"
+    sh(top, ["clone", "-q", remote.clone(), a.clone()])?
+    for repo in [a.clone()] {
+        sh(repo, ["config", "user.name", "Test"])?
+        sh(repo, ["config", "user.email", "test@example.com"])?
+        sh(repo, ["checkout", "-q", "-b", "main"])?
+    }
+    put(a, "Plan.md", "one\ntwo\nthree\nfour\nfive\n")?
+    let first = sync(a, [], "2026-12-27 10.00")
+    assert first.ok
+    assert first.pushed
+    sh(top, ["clone", "-q", remote, b.clone()])?
+    sh(b, ["config", "user.name", "Test"])?
+    sh(b, ["config", "user.email", "test@example.com"])?
+    (top, a, b)
+}
+
+test "edits on both sides merge, overlaps keep yours and copy theirs" {
+    provide { std.sys.Host } {
+        let (top, a, b) = setup("merge")?
+        // Different lines: merged.
+        put(a, "Plan.md", "ONE\ntwo\nthree\nfour\nfive\n")?
+        put(b, "Plan.md", "one\ntwo\nthree\nfour\nFIVE\n")?
+        put(b, "Fresh.md", "new on b\n")?
+        let s1 = sync(a, [], "2026-12-27 10.01")
+        assert s1.ok
+        assert s1.committed
+        assert s1.pushed
+        let s2 = sync(b, [], "2026-12-27 10.02")
+        assert s2.ok
+        assert s2.conflicts.len() == 0
+        assert get(b, "Plan.md")? == "ONE\ntwo\nthree\nfour\nFIVE\n"
+        assert s2.changed.contains("Plan.md")
+        let s3 = sync(a, [], "2026-12-27 10.03")
+        assert s3.ok
+        assert get(a, "Plan.md")? == "ONE\ntwo\nthree\nfour\nFIVE\n"
+        assert get(a, "Fresh.md")? == "new on b\n"
+        assert s3.info.ahead == 0
+        assert s3.info.behind == 0
+
+        // Same line: b's version stays, a's is copied next to it.
+        put(a, "Plan.md", "ONE\ntwo\nthree from a\nfour\nFIVE\n")?
+        put(b, "Plan.md", "ONE\ntwo\nthree from b\nfour\nFIVE\n")?
+        assert sync(a, [], "2026-12-27 10.04").ok
+        let s4 = sync(b, [], "2026-12-27 10.05")
+        assert s4.ok
+        assert s4.pushed
+        assert s4.conflicts.len() == 1
+        let c = s4.conflicts.get(0)?
+        assert c.kept == "local"
+        assert c.copy == "Plan (conflict 2026-12-27 10.05).md"
+        assert get(b, "Plan.md")? == "ONE\ntwo\nthree from b\nfour\nFIVE\n"
+        assert get(b, c.copy)? == "ONE\ntwo\nthree from a\nfour\nFIVE\n"
+        assert !get(b, "Plan.md")?.contains("<<<<<<<")
+        assert info(b).dirty == 0
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "a file deleted on one side and changed on the other is kept" {
+    provide { std.sys.Host } {
+        let (top, a, b) = setup("delete")?
+        std.sys.Fs.remove(desk.paths.join(a, "Plan.md"))?
+        assert sync(a, [], "2026-12-27 11.00").ok
+        put(b, "Plan.md", "one\ntwo\nthree\nfour\nfive\nsix\n")?
+        let s = sync(b, [], "2026-12-27 11.01")
+        assert s.ok
+        assert s.conflicts.len() == 1
+        assert get(b, "Plan.md")? == "one\ntwo\nthree\nfour\nfive\nsix\n"
+        assert sync(a, [], "2026-12-27 11.02").ok
+        assert get(a, "Plan.md")? == "one\ntwo\nthree\nfour\nfive\nsix\n"
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "held notes stay out of commits" {
+    provide { std.sys.Host } {
+        let (top, a, _b) = setup("held")?
+        put(a, "Untitled.md", "")?
+        put(a, "Real.md", "real\n")?
+        let s = sync(a, ["Untitled.md"], "2026-12-27 12.00")
+        assert s.ok
+        assert s.committed
+        assert info(a).dirty == 1
+        assert status(a).get(0)?.path == "Untitled.md"
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "a repository without a remote just commits" {
+    provide { std.sys.Host } {
+        let top = "/tmp/nosk-git-test-local-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(top)?
+        sh(top, ["init", "-q", "-b", "main"])?
+        sh(top, ["config", "user.name", "Test"])?
+        sh(top, ["config", "user.email", "test@example.com"])?
+        put(top, "a.md", "a\n")?
+        let s = sync(top, [], "2026-12-27 13.00")
+        assert s.ok
+        assert s.committed
+        assert !s.pushed
+        assert info(top).upstream == ""
+        assert info(top).dirty == 0
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "status and messages" {
+    let changes = parse_status("?? New.md\u{0} M Plan.md\u{0}R  To.md\u{0}From.md\u{0} D Gone.md\u{0}")
+    assert changes.len() == 4
+    assert changes.get(2)?.from == "From.md"
+    assert message([Change { code: " M", path: "Plan.md" }]) == "nosk: edit Plan.md"
+    assert message(changes) == "nosk: update 4 files\n\nadd New.md\nedit Plan.md\nmove From.md → To.md\ndelete Gone.md"
+}

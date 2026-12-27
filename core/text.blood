@@ -1,0 +1,93 @@
+namespace nosk.text
+
+// Small text helpers shared by the modules: Unicode classes the JS used regexes for, and HTML
+// escaping.
+
+/// The scalar starting at byte `at` of `s` (which must be a char boundary below `s.len()`).
+pub fn char_at(s: str, at: u64) -> std.text.Decoded {
+    std.text.decode_char(s, at)
+}
+
+/// The scalar ending just before byte `at` (`at > 0`, a char boundary).
+pub fn char_before(s: str, at: u64) -> std.text.Char {
+    std.text.decode_char(s, std.text.char_start_before(s, at)).c
+}
+
+/// `\p{L}`: a letter.
+pub fn is_letter(c: std.text.Char) -> bool {
+    if c < 128 { return std.text.is_ascii_alpha(c.to_u8()) }
+    std.text.is_alphabetic(c)
+}
+
+/// `\p{N}`: a number.
+pub fn is_number(c: std.text.Char) -> bool {
+    if c < 128 { return std.text.is_ascii_digit(c.to_u8()) }
+    std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)
+}
+
+/// `[\p{L}\p{N}]`
+pub fn is_word(c: std.text.Char) -> bool {
+    is_letter(c) || is_number(c)
+}
+
+/// HTML text and attribute escaping: & < > " '.
+pub fn push_escaped(mut out: str, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let rep = match s.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+}
+
+pub fn escape_html(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    push_escaped(mut out, s)
+    out
+}
+
+/// Escaping for text the editor overlays: & < > only, so every character keeps its width.
+pub fn push_escaped_text(mut out: str, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let rep = match s.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            _ => ""
+        }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+}
+
+/// "a,b, c" / "a b" split on runs of commas and whitespace, empty parts dropped.
+pub fn split_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let sep = i == s.len() || s.byte(i) == ',' || std.text.is_ascii_space(s.byte(i))
+        if sep {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}

@@ -1,0 +1,66 @@
+namespace nosk.merge
+
+priv fn lines(xs: Vec<str>) -> str { std.text.join(xs, "\n") }
+
+priv fn base() -> str { lines(["# Plan", "", "one", "two", "three", "", "end"]) }
+
+test "match_lines matches common lines in order" {
+    let m = match_lines(["a", "b", "c", "d"], ["a", "x", "c", "d"])
+    assert m.len() == 4 && m[0] == 0 && m[1] == -1 && m[2] == 2 && m[3] == 3
+    let none = match_lines(["a", "b"], [])
+    assert none.len() == 2 && none[0] == -1 && none[1] == -1
+}
+
+test "merge3 takes whichever side changed" {
+    let b = base()
+    assert merge3(b, b, "x") == Merged { text: "x", conflicts: 0 }
+    assert merge3(b, "y", b) == Merged { text: "y", conflicts: 0 }
+    assert merge3(b, "same", "same") == Merged { text: "same", conflicts: 0 }
+}
+
+test "merge3 combines edits to different lines" {
+    let b = base()
+    let ours = b.replace("one", "ONE")
+    let theirs = b.replace("three", "THREE")
+    theirs.push("\nappended")
+    assert merge3(b, ours, theirs) == Merged {
+        text: lines(["# Plan", "", "ONE", "two", "THREE", "", "end", "appended"]), conflicts: 0
+    }
+}
+
+test "merge3 combines an insertion with a deletion elsewhere" {
+    let b = base()
+    let ours = b.replace("two\n", "")
+    let theirs = b.replace("# Plan", "# Plan\nnew intro")
+    assert merge3(b, ours, theirs).text == lines(["# Plan", "new intro", "", "one", "three", "", "end"])
+}
+
+test "merge3 keeps ours where both changed the same lines" {
+    let b = base()
+    let ours = b.replace("two", "two (mine)")
+    let theirs = b.replace("two", "two (theirs)").replace("end", "END")
+    assert merge3(b, ours, theirs) == Merged {
+        text: lines(["# Plan", "", "one", "two (mine)", "three", "", "END"]), conflicts: 1
+    }
+}
+
+test "merge3 does not duplicate identical additions on both sides" {
+    let b = base()
+    let ours = "$b\n- [ ] task"
+    let theirs = "$b\n- [ ] task"
+    assert merge3(b, ours, theirs) == Merged { text: ours.clone(), conflicts: 0 }
+    let both = merge3(b, "$b\nmine", "x\n$b\ntheirs")
+    assert both.text.starts_with("x\n# Plan")
+    assert both.conflicts == 1
+}
+
+test "merge3 handles empty files" {
+    assert merge3("", "a", "") == Merged { text: "a", conflicts: 0 }
+    assert merge3("", "a", "b") == Merged { text: "a", conflicts: 1 }
+}
+
+test "git_blob_sha matches git hash-object" {
+    // printf 'hello\n' | git hash-object --stdin
+    assert git_blob_sha(std.bytes.of_str("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert git_blob_sha(std.bytes.of_str("")) == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+}

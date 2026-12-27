@@ -469,6 +469,22 @@ export class VaultSync extends Emitter {
         return this.store.view();
     }
 
+    /** What the device has for one path: GitHub's copy (`file`) and any local edit (`edit`). */
+    async entry(path) {
+        const [file, edit] = await Promise.all([this.store.getFile(path), this.store.getPending(path)]);
+        return { file, edit };
+    }
+
+    /** One string per local edit; it changes when the set of edited files does. */
+    async pendingShape() {
+        return (await this.store.allPending()).map((e) => `${e.path}${e.text === null ? ':x' : ''}`);
+    }
+
+    /** When the last pull finished (ms), or null. */
+    pulledAt() {
+        return this.store.getMeta('pulledAt');
+    }
+
     // ------------------------------------------------------------ push
 
     schedulePush(delay = this.pushDelayMs) {

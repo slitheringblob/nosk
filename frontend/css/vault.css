@@ -24,6 +24,34 @@
 .setup__steps { margin: 4px 0 0; padding-left: 18px; color: var(--txt-3); font-size: 12px; line-height: 1.7; }
 .setup__steps a { color: var(--amber); }
 .setup__steps b { color: var(--txt-2); font-weight: 600; }
+.setup__card > .link-btn { justify-self: start; }
+
+/* Desktop app: recent vaults, and a list of folders to pick from under the path field. */
+.setup__recent { display: flex; flex-wrap: wrap; gap: 6px; }
+.setup__recent .btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-browser {
+    max-height: 180px;
+    margin: 0;
+    padding: 4px 0;
+    overflow-y: auto;
+    list-style: none;
+    border: 1px solid var(--bdr);
+    background: var(--surface-2);
+}
+.folder-browser:empty { display: none; }
+.folder-browser button {
+    width: 100%;
+    padding: 3px 10px;
+    background: none;
+    border: 0;
+    color: var(--txt-2);
+    font-size: 12px;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.folder-browser button:hover, .folder-browser button:focus-visible { color: var(--amber); background: var(--amber-wash); }
 
 /* --- Layout --------------------------------------------------------------------------------- */
 

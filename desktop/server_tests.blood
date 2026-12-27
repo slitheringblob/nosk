@@ -1,0 +1,10 @@
+namespace desk.server_tests
+
+test "query values decode like the browser encodes them" {
+    // URLSearchParams writes spaces as `+` and a literal `+` as `%2B`.
+    assert desk.server.query_value("path=Resources%2Fvalue+value+4813.md", "path") == .Some("Resources/value value 4813.md")
+    assert desk.server.query_value("path=C%2B%2B+notes.md&x=1", "path") == .Some("C++ notes.md")
+    assert desk.server.query_value("since=12&path=a%20b.md", "path") == .Some("a b.md")
+    assert desk.server.query_value("since=12", "path") == .None
+    assert desk.server.query_value("path=", "path") == .Some("")
+}

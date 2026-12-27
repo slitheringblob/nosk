@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { folderMoves, movedPath, notePathFrom, relativePath, rewriteLinks, taskLines } from '../../js/vault/app.js';
 import { canDrop } from '../../js/vault/tree.js';
-import { applyTemplate, dailyPath, detectDaily, formatDate, patternRegExp } from '../../js/vault/daily.js';
+import { applyTemplate, dailyPath, detectDaily, formatDate, patternMatcher } from '../../js/vault/daily.js';
 import { NoteEditor, continuation, toggleTaskLine } from '../../js/vault/editor.js';
 import { LinkIndex } from '../../js/vault/links.js';
 
@@ -15,9 +15,9 @@ describe('daily notes', () => {
     });
 
     it('matches existing files against a pattern', () => {
-        expect(patternRegExp('MMM-YY/DMMMYY').test('Nov-25/12Nov25')).toBe(true);
-        expect(patternRegExp('MMM-YY/DMMMYY').test('Jan-24/Jan Retro')).toBe(false);
-        expect(patternRegExp('YYYY-MM-DD').test('2026-11-21')).toBe(true);
+        expect(patternMatcher('MMM-YY/DMMMYY').test('Nov-25/12Nov25')).toBe(true);
+        expect(patternMatcher('MMM-YY/DMMMYY').test('Jan-24/Jan Retro')).toBe(false);
+        expect(patternMatcher('YYYY-MM-DD').test('2026-11-21')).toBe(true);
     });
 
     it('trusts the files over Obsidian settings when they disagree', () => {

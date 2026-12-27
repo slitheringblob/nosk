@@ -1,0 +1,64 @@
+namespace nosk.search
+
+priv fn sample() -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    v.set("Home.md", .Note, "Welcome. See [[Plan]].")
+    v.set("Projects/Plan.md", .Note, "---\ntags: [work]\n---\nThe plan for #launch. Rocket rocket.")
+    v.set("Projects/Ideas/idea 2.md", .Note, "Rocket fuel? [plan](../Plan.md)")
+    v.set("Projects/Ideas/idea 10.md", .Note, "Nothing here")
+    v.set("Projects/diagram.png", .Other, "")
+    v.set(".obsidian/daily-notes.json", .Config, "{}")
+    v
+}
+
+priv fn paths(hits: Vec<Hit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hits { out.push(h.path.clone()) }
+    out
+}
+
+test "full text matches every term and ranks title hits first" {
+    let v = sample()
+    let results = full_text(mut v, "rocket", 40)
+    assert paths(results) == ["Projects/Plan.md", "Projects/Ideas/idea 2.md"]
+    assert results[0].snippet.contains("<mark>Rocket</mark>")
+    assert full_text(mut v, "rocket fuel", 40).len() == 1
+    assert full_text(mut v, "plan", 40)[0].path == "Projects/Plan.md"
+}
+
+test "full text filters by #tag from frontmatter or body" {
+    let v = sample()
+    assert paths(full_text(mut v, "#work", 40)) == ["Projects/Plan.md"]
+    assert paths(full_text(mut v, "#launch rocket", 40)) == ["Projects/Plan.md"]
+    let t = tags(mut v)
+    assert t.len() == 2
+    assert t[0].0 == "launch" && t[0].1 == 1 && t[1].0 == "work" && t[1].1 == 1
+}
+
+test "the quick switcher finds files by name" {
+    let v = sample()
+    assert files(mut v, "idea", 12) == ["Projects/Ideas/idea 2.md", "Projects/Ideas/idea 10.md"]
+    assert files(mut v, "daily", 12).is_empty()
+    assert files(mut v, "  ", 12).is_empty()
+}
+
+test "backlinks come from wikilinks and markdown links" {
+    let v = sample()
+    let hits = backlinks(mut v, "Projects/Plan.md")
+    assert hits.len() == 2
+    assert hits[0].0 == "Home.md" && hits[1].0 == "Projects/Ideas/idea 2.md"
+}
+
+test "snippets escape HTML and mark every term" {
+    assert mark_terms("a <b> & B", ["b"]) == "a &lt;<mark>b</mark>&gt; &amp; <mark>B</mark>"
+    assert squash_space("a \n\t b") == "a b"
+}
+
+test "edits show up in the next search" {
+    let v = sample()
+    assert full_text(mut v, "zebra", 40).is_empty()
+    v.set("Home.md", .Note, "a zebra")
+    assert paths(full_text(mut v, "zebra", 40)) == ["Home.md"]
+    assert v.remove("Home.md")
+    assert full_text(mut v, "zebra", 40).is_empty()
+}

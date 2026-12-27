@@ -1,0 +1,292 @@
+namespace nosk.daily
+
+// Daily notes, named the way the vault already names them. Patterns use Obsidian/moment
+// tokens (YYYY, YY, MMMM, MMM, MM, M, DD, D, dddd, ddd; [text] is literal) and may contain
+// folders, e.g. "MMM-YY/DMMMYY" for Worklog/Nov-25/12Nov25.md.
+
+const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const CANDIDATES: [str; 8] = [
+    "YYYY-MM-DD", "DD-MM-YYYY", "MMM-YY/DMMMYY", "DMMMYY",
+    "YYYY/MM/YYYY-MM-DD", "YYYY/YYYY-MM-DD", "D MMM YYYY", "MM-DD-YYYY",
+]
+
+/// A local date and time, as the device's clock reads it.
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub year: u64
+    /// 1..=12
+    pub month: u64
+    /// 1..=31
+    pub day: u64
+    /// 0 = Sunday
+    pub weekday: u64 = 0
+    pub hour: u64 = 0
+    pub minute: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    Lit
+    Year4
+    Year2
+    MonthName
+    MonthShort
+    Month2
+    Month
+    Day2
+    Day
+    DayName
+    DayShort
+}
+
+/// One piece of a pattern: a token, or literal text (`[..]` or anything else).
+pub struct Piece {
+    pub tok: Tok
+    pub text: str = ""
+}
+
+/// The token at `at`, longest first like the regex alternation: (kind, bytes consumed).
+priv fn token_at(p: str, at: u64) -> (Tok, u64) {
+    if p.matches_at(at, "YYYY") { return (.Year4, 4) }
+    if p.matches_at(at, "YY") { return (.Year2, 2) }
+    if p.matches_at(at, "MMMM") { return (.MonthName, 4) }
+    if p.matches_at(at, "MMM") { return (.MonthShort, 3) }
+    if p.matches_at(at, "MM") { return (.Month2, 2) }
+    if p.matches_at(at, "M") { return (.Month, 1) }
+    if p.matches_at(at, "DD") { return (.Day2, 2) }
+    if p.matches_at(at, "D") { return (.Day, 1) }
+    if p.matches_at(at, "dddd") { return (.DayName, 4) }
+    if p.matches_at(at, "ddd") { return (.DayShort, 3) }
+    (.Lit, 0)
+}
+
+/// `pattern` as tokens and literal runs.
+pub fn pieces(pattern: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let lit = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        if pattern.byte(at) == '[' {
+            let close = std.bytes.find_byte(pattern, at + 1, pattern.len(), ']')
+            if close < pattern.len() {
+                lit.push(pattern[at + 1..close])
+                at = close + 1
+                continue
+            }
+        }
+        let (tok, n) = token_at(pattern, at)
+        if n == 0 {
+            let d = nosk.text.char_at(pattern, at)
+            lit.push(pattern[at..at + d.len])
+            at += d.len
+            continue
+        }
+        if !lit.is_empty() { out.push(Piece { tok: .Lit, text: std.mem.take(mut lit) }) }
+        out.push(Piece { tok })
+        at += n
+    }
+    if !lit.is_empty() { out.push(Piece { tok: .Lit, text: lit }) }
+    out
+}
+
+priv fn push_pad2(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+/// `date` written with `pattern`.
+pub fn format_date(date: Date, pattern: str) -> str {
+    let out = ""
+    for piece in pieces(pattern) {
+        match piece.tok {
+            .Lit => out.push(piece.text)
+            .Year4 => out.push_u64(date.year)
+            .Year2 => push_pad2(mut out, date.year % 100)
+            .MonthName => out.push(MONTHS[date.month - 1])
+            .MonthShort => out.push(MONTHS[date.month - 1][..3])
+            .Month2 => push_pad2(mut out, date.month)
+            .Month => out.push_u64(date.month)
+            .Day2 => push_pad2(mut out, date.day)
+            .Day => out.push_u64(date.day)
+            .DayName => out.push(DAYS[date.weekday])
+            .DayShort => out.push(DAYS[date.weekday][..3])
+        }
+    }
+    out
+}
+
+priv fn digits_at(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && std.text.is_ascii_digit(s.byte(k)) { k += 1 }
+    k - at
+}
+
+/// ASCII-case-insensitive `word` at `at`.
+priv fn word_at(s: str, at: u64, word: str) -> bool {
+    at + word.len() <= s.len() && std.bytes.eq_ignore_ascii_case(s, at, at + word.len(), word)
+}
+
+/// Whether `text[at..]` matches `ps[i..]` in full (case-insensitive, with backtracking).
+priv fn match_from(ps: Vec<Piece>, i: u64, text: str, at: u64) -> bool {
+    if i == ps.len() { return at == text.len() }
+    let p = ps[i]
+    let digits = digits_at(text, at)
+    match p.tok {
+        .Lit => word_at(text, at, p.text) && match_from(ps, i + 1, text, at + p.text.len())
+        .Year4 => digits >= 4 && match_from(ps, i + 1, text, at + 4)
+        .Year2 | .Month2 | .Day2 => digits >= 2 && match_from(ps, i + 1, text, at + 2)
+        .Month | .Day => {
+            (digits >= 2 && match_from(ps, i + 1, text, at + 2)) || (digits >= 1 && match_from(ps, i + 1, text, at + 1))
+        }
+        .MonthName => {
+            for m in MONTHS {
+                if word_at(text, at, m) && match_from(ps, i + 1, text, at + m.len()) { return true }
+            }
+            false
+        }
+        .MonthShort => {
+            for m in MONTHS {
+                if word_at(text, at, m[..3]) && match_from(ps, i + 1, text, at + 3) { return true }
+            }
+            false
+        }
+        .DayName => {
+            for d in DAYS {
+                if word_at(text, at, d) && match_from(ps, i + 1, text, at + d.len()) { return true }
+            }
+            false
+        }
+        .DayShort => {
+            for d in DAYS {
+                if word_at(text, at, d[..3]) && match_from(ps, i + 1, text, at + 3) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Whether `name` (a path relative to the daily folder, without .md) is written with `pattern`.
+pub fn matches_pattern(pattern: str, name: str) -> bool {
+    match_from(pieces(pattern), 0, name, 0)
+}
+
+/// `value` without leading and trailing slashes.
+pub fn trim_slashes(value: str) -> str {
+    std.text.trim_bytes(value) { c => c == '/' }
+}
+
+/// Obsidian's daily-notes settings (all optional).
+pub struct Config {
+    pub folder: str = ""
+    pub format: str = ""
+    pub template: str = ""
+}
+
+/// Where daily notes live and how they're named.
+@derive(Eq, Show)
+pub struct Daily {
+    pub folder: str
+    pub format: str
+    /// The template note's path, "" for none.
+    pub template: str
+}
+
+/// Work out where daily notes live: Obsidian's settings, corrected by what the vault's files
+/// actually look like (the settings and the files often disagree).
+pub fn detect(paths: Vec<str>, config: Config) -> Daily {
+    let folder = trim_slashes(config.folder)
+    let prefix = if folder.is_empty() { "" } else { "$folder/" }
+    let notes: Vec<str> = []
+    for p in paths {
+        if nosk.links.is_md(p) && p.starts_with(prefix) && p.len() >= prefix.len() + 3 {
+            notes.push(p[prefix.len()..p.len() - 3].clone())
+        }
+    }
+    let candidates: Vec<str> = []
+    if !config.format.is_empty() { candidates.push(config.format.clone()) }
+    for c in CANDIDATES {
+        if !candidates.contains(c) { candidates.push(c.clone()) }
+    }
+    let best = if config.format.is_empty() { "YYYY-MM-DD" } else { config.format.clone() }
+    let best_hits: u64 = 0
+    for format in candidates {
+        let ps = pieces(format)
+        let hits: u64 = 0
+        for n in notes {
+            if match_from(ps, 0, n, 0) { hits += 1 }
+        }
+        if hits > best_hits {
+            best = format.clone()
+            best_hits = hits
+        }
+    }
+    Daily { folder, format: best, template: trim_slashes(config.template) }
+}
+
+/// Vault path of the daily note for `date`.
+pub fn daily_path(date: Date, folder: str, format: str) -> str {
+    let name = format_date(date, format)
+    let dir = trim_slashes(folder)
+    if dir.is_empty() { "$name.md" } else { "$dir/$name.md" }
+}
+
+/// Obsidian template variables: {{date}}, {{date:FORMAT}}, {{time}}, {{time:FORMAT}}, {{title}}.
+pub fn apply_template(text: str, date: Date, title: str, format: str) -> str {
+    let fmt = if format.is_empty() { "YYYY-MM-DD" } else { format.clone() }
+    let a = replace_var(text, "date", true) { custom => format_date(date, if custom.is_empty() { fmt } else { custom }) }
+    let b = replace_var(a, "time", true) { custom =>
+        if custom.is_empty() {
+            let t = ""
+            push_pad2(mut t, date.hour)
+            t.push(":")
+            push_pad2(mut t, date.minute)
+            t
+        } else {
+            format_date(date, custom)
+        }
+    }
+    replace_var(b, "title", false) { _ => title.clone() }
+}
+
+/// Replace every `{{ name }}` (and `{{ name:custom }}` when `custom_ok`), case-insensitively.
+/// `value` gets the trimmed custom text, or "".
+priv fn replace_var(text: str, name: str, custom_ok: bool, value: str -> str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at + 1 < text.len() {
+        if text.byte(at) == '{' && text.byte(at + 1) == '{' {
+            if var_at(text, at + 2, name, custom_ok) is .Some((end, custom)) {
+                out.push(text[copied..at])
+                out.push(value(custom))
+                at = end
+                copied = end
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// After "{{" at `at`: `\s*name(?::([^}]+))?\s*}}`. Returns (end, trimmed custom).
+priv fn var_at(text: str, at: u64, name: str, custom_ok: bool) -> Option<(u64, str)> {
+    let k = at
+    while k < text.len() && std.text.is_ascii_space(text.byte(k)) { k += 1 }
+    if !word_at(text, k, name) { return .None }
+    k += name.len()
+    if custom_ok && k < text.len() && text.byte(k) == ':' {
+        let close = std.bytes.find_byte(text, k + 1, text.len(), '}')
+        if close > k + 1 && close + 1 < text.len() && text.byte(close + 1) == '}' {
+            return .Some((close + 2, text[k + 1..close].trim()))
+        }
+    }
+    while k < text.len() && std.text.is_ascii_space(text.byte(k)) { k += 1 }
+    if k + 1 < text.len() && text.byte(k) == '}' && text.byte(k + 1) == '}' { return .Some((k + 2, "")) }
+    .None
+}

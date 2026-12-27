@@ -1,0 +1,225 @@
+namespace nosk.note
+
+// A note's parts: the frontmatter block (Obsidian properties) and the body, plus its tags.
+
+/// One frontmatter value: a scalar or a list.
+@derive(Eq, Show)
+pub enum Value {
+    Text(str)
+    List(Vec<str>)
+}
+
+/// Frontmatter keys in the order they appear.
+@derive(Eq, Show)
+pub struct Props {
+    pub keys: Vec<str> = []
+    pub values: Vec<Value> = []
+}
+
+pub fn Props.get(p: Props, key: str) -> Option<Value> {
+    for i in 0..p.keys.len() {
+        if p.keys[i] == key { return .Some(p.values[i].clone()) }
+    }
+    .None
+}
+
+priv fn Props.set(mut p: Props, move key: str, move value: Value) {
+    for i in 0..p.keys.len() {
+        if p.keys[i] == key {
+            p.values[i] = move value
+            return
+        }
+    }
+    p.keys.push(move key)
+    p.values.push(move value)
+}
+
+priv fn Props.push_item(mut p: Props, key: str, move item: str) {
+    for i in 0..p.keys.len() {
+        if p.keys[i] == key {
+            if p.values[i] is .List(items) {
+                let more = items.clone()
+                more.push(move item)
+                p.values[i] = .List(more)
+            }
+            return
+        }
+    }
+}
+
+/// `'x'` and `"x"` without their quotes.
+pub fn unquote(value: str) -> str {
+    let v = value.trim()
+    let n = v.len()
+    if n >= 2 && (v.byte(0) == '\'' || v.byte(0) == '"') && v.byte(n - 1) == v.byte(0) {
+        return v[1..n - 1].clone()
+    }
+    v
+}
+
+/// Just enough YAML for Obsidian properties: scalars, inline [lists] and "- item" lists.
+pub fn parse_frontmatter(source: str) -> Props {
+    let data = Props {}
+    let list_key: Option<str> = .None
+    for raw in source.split("\n") {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if list_key is .Some(key) {
+            let indented = std.text.is_ascii_space(line.byte(0))
+            if t.starts_with("-") && (indented || line.starts_with("-")) {
+                data.push_item(key, unquote(t[1..].clone()))
+                continue
+            }
+        }
+        // ^([^\s:][^:]*):\s*(.*)$
+        let colon = std.bytes.find_byte_opt(line, ':') ?? line.len()
+        if colon == 0 || colon == line.len() || std.text.is_ascii_space(line.byte(0)) {
+            list_key = .None
+            continue
+        }
+        let key = line[..colon].trim()
+        let value = line[colon + 1..].trim()
+        if value.is_empty() {
+            data.set(key.clone(), .List([]))
+            list_key = .Some(key)
+        } else if value.starts_with("[") && value.ends_with("]") {
+            let items: Vec<str> = []
+            let inner = value[1..value.len() - 1].clone()
+            for part in inner.split(",") {
+                let u = unquote(part)
+                if !u.is_empty() { items.push(u) }
+            }
+            data.set(key, .List(items))
+            list_key = .None
+        } else {
+            data.set(key, .Text(unquote(value)))
+            list_key = .None
+        }
+    }
+    // An empty list reads as an empty value.
+    for i in 0..data.values.len() {
+        if data.values[i] is .List(items) && items.is_empty() { data.values[i] = .Text("") }
+    }
+    data
+}
+
+/// A note split into its frontmatter and body.
+pub struct Split {
+    pub props: Props
+    pub body: str
+    pub has_frontmatter: bool
+    /// Byte offset where the body starts.
+    pub body_at: u64
+}
+
+/// Split off a leading `---` block (/^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/).
+pub fn split_frontmatter(text: str) -> Split {
+    let none = Split { props: Props {}, body: text.clone(), has_frontmatter: false, body_at: 0 }
+    let open = if text.starts_with("---\n") { 4 } else if text.starts_with("---\r\n") { 5 } else { return none }
+    // The block may be empty: "---\n---".
+    let at = open - 1
+    loop {
+        let nl = std.bytes.find_byte(text, at, text.len(), '\n')
+        if nl >= text.len() { return none }
+        let start = nl + 1
+        if text.matches_at(start, "---") {
+            let k = start + 3
+            while k < text.len() && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+            let end: Option<u64> = if k == text.len() {
+                .Some(k)
+            } else if text.byte(k) == '\n' {
+                .Some(k + 1)
+            } else if text.byte(k) == '\r' && k + 1 < text.len() && text.byte(k + 1) == '\n' {
+                .Some(k + 2)
+            } else {
+                .None
+            }
+            if end is .Some(body_at) {
+                let inner_end = if nl > 0 && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                let inner = if inner_end > open { text[open..inner_end].clone() } else { "" }
+                return Split {
+                    props: parse_frontmatter(inner), body: text[body_at..].clone(),
+                    has_frontmatter: true, body_at
+                }
+            }
+        }
+        at = start
+    }
+}
+
+/// `text` without fenced code blocks and inline `code` spans.
+pub fn prose(body: str) -> str {
+    let unfenced = nosk.links.strip_fenced(body)
+    let out = std.text.with_capacity(unfenced.len())
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < unfenced.len() {
+        if unfenced.byte(at) == '`' {
+            let k = at + 1
+            while k < unfenced.len() && unfenced.byte(k) != '`' && unfenced.byte(k) != '\n' { k += 1 }
+            if k < unfenced.len() && unfenced.byte(k) == '`' {
+                out.push(unfenced[start..at])
+                at = k + 1
+                start = at
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(unfenced[start..])
+    out
+}
+
+/// A tag character: `[\p{L}\p{N}_\-/]`.
+pub fn is_tag_char(c: std.text.Char) -> bool {
+    c == '_' || c == '-' || c == '/' || nosk.text.is_word(c)
+}
+
+/// Byte length of the #tag body starting at `at` (just past the `#`), or 0 if there is none
+/// (a tag needs at least one character that isn't a number).
+pub fn tag_len(s: str, at: u64) -> u64 {
+    let k = at
+    let named = false
+    while k < s.len() {
+        let d = nosk.text.char_at(s, k)
+        if !is_tag_char(d.c) { break }
+        if !nosk.text.is_number(d.c) { named = true }
+        k += d.len
+    }
+    if named { k - at } else { 0 }
+}
+
+/// Tags from frontmatter (`tags`/`tag`) and #tags in the body outside code, first seen first.
+pub fn note_tags(text: str) -> Vec<str> {
+    let split = split_frontmatter(text)
+    let tags: Vec<str> = []
+    for key in ["tags", "tag"] {
+        let list = match split.props.get(key) {
+            .Some(.List(items)) => items
+            .Some(.Text(s)) => nosk.text.split_list(s)
+            .None => []
+        }
+        for t in list {
+            let tag = if t.starts_with("#") { t[1..].trim() } else { t.trim() }
+            if !tag.is_empty() && !tags.contains(tag) { tags.push(tag) }
+        }
+    }
+    let p = prose(split.body)
+    let i: u64 = 0
+    while i < p.len() {
+        // (?:^|[\s(])#tag
+        let opens = p.byte(i) == '#' && (i == 0 || std.text.is_ascii_space(p.byte(i - 1)) || p.byte(i - 1) == '(')
+        if opens {
+            let n = tag_len(p, i + 1)
+            if n > 0 {
+                let tag = p[i + 1..i + 1 + n].clone()
+                if !tags.contains(tag) { tags.push(tag) }
+                i += 1 + n
+                continue
+            }
+        }
+        i += 1
+    }
+    tags
+}

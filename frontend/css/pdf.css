@@ -1,0 +1,468 @@
+/* nosk's PDF reader (js/vault/pdf-view.js): toolbar, pages, highlights, popovers and the
+   highlights panel. pdf.js's own viewer stylesheet (lib/pdfjs/pdf_viewer.css) is loaded with the
+   first PDF and handles the page layers; these rules only theme it. Uses main.css tokens. */
+
+.view.view--pdf {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - 48px);
+    min-height: 0;
+    overflow: hidden;
+}
+.editor.note--pdf {
+    max-width: none;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.pdf-view {
+    --hl-yellow: #ffd84d;
+    --hl-green: #8ee07a;
+    --hl-blue: #7cc4ff;
+    --hl-pink: #ff8fc8;
+    --pdf-desk: color-mix(in srgb, var(--bg) 82%, #000);
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+:root[data-theme='light'] .pdf-view {
+    --pdf-desk: #dfe2e9;
+}
+
+/* --- Toolbar --------------------------------------------------------------------------------- */
+
+.pdf-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 14px;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--bdr);
+    background: var(--bg-elev);
+    font-size: 12px;
+    flex: none;
+}
+.pdf-toolbar__group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.pdf-toolbar__spacer {
+    flex: 1;
+}
+.pdf-toolbar input,
+.pdf-toolbar select {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+}
+.pdf-page-input {
+    width: 52px;
+    text-align: center;
+}
+.pdf-page-total {
+    min-width: 44px;
+}
+.pdf-zoom {
+    width: 104px;
+}
+.pdf-find-input {
+    width: 180px;
+}
+.pdf-find-count {
+    min-width: 64px;
+    font-size: 11px;
+}
+.pdf-toolbar :is(.btn, .icon-btn).is-on {
+    border-color: var(--amber-line);
+    color: var(--amber);
+    background: var(--amber-wash);
+}
+
+/* --- Pages ----------------------------------------------------------------------------------- */
+
+.pdf-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+}
+.pdf-stage {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    background: var(--pdf-desk);
+}
+.pdf-scroll {
+    position: absolute;
+    inset: 0;
+    overflow: auto;
+    outline: none;
+}
+.pdf-scroll .pdfViewer {
+    --page-margin: 14px auto 0;
+    --page-border: 0 solid transparent;
+    padding-bottom: 24px;
+}
+.pdf-scroll .pdfViewer .page {
+    box-shadow:
+        0 1px 3px #0000004d,
+        0 0 0 1px #00000014;
+}
+.pdf-notice {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    text-align: center;
+    font-size: 12.5px;
+}
+.pdf-notice[hidden] {
+    display: none;
+}
+
+/* Dark pages: the rendered page is inverted (hues kept), highlights and text layer are not. */
+.pdf-view.is-dark-page .pdfViewer .page {
+    background-color: #111;
+}
+.pdf-view.is-dark-page .pdfViewer .canvasWrapper {
+    filter: invert(0.88) hue-rotate(180deg);
+}
+
+/* The text layer's selection colour, in nosk's accent (line breaks stay unmarked). */
+.pdf-scroll .textLayer ::selection {
+    background: color-mix(in srgb, var(--blue) 35%, transparent);
+}
+.pdf-scroll .textLayer br::selection {
+    background: transparent;
+}
+.pdf-scroll .textLayer .highlight {
+    background-color: color-mix(in srgb, var(--amber) 40%, transparent);
+}
+.pdf-scroll .textLayer .highlight.selected {
+    background-color: color-mix(in srgb, var(--orange) 55%, transparent);
+}
+
+/* --- Highlights on the page ---------------------------------------------------------------- */
+
+/* The layer (not each mark) blends with the page below, so the text shows through. */
+.pdf-hl-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 1;
+    mix-blend-mode: multiply;
+}
+.pdf-hl {
+    --hl: var(--hl-yellow);
+    position: absolute;
+    background: var(--hl);
+    border-radius: 2px;
+}
+.pdf-hl--green {
+    --hl: var(--hl-green);
+}
+.pdf-hl--blue {
+    --hl: var(--hl-blue);
+}
+.pdf-hl--pink {
+    --hl: var(--hl-pink);
+}
+.pdf-hl--flash {
+    --hl: var(--hl-blue);
+    animation: pdf-flash 2.4s ease-out forwards;
+}
+.pdf-hl.is-flash {
+    animation: pdf-blink 1.2s ease-out;
+}
+.pdf-hl.has-comment::before {
+    content: '';
+    position: absolute;
+    top: -3px;
+    left: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--hl) 100%, #000 35%);
+    box-shadow: 0 0 0 1.5px #fff;
+}
+.pdf-view.is-dark-page .pdf-hl-layer {
+    mix-blend-mode: screen;
+}
+.pdf-view.is-dark-page .pdf-hl {
+    opacity: 0.45;
+}
+.pdf-scroll.is-over-highlight .textLayer :is(span, br) {
+    cursor: pointer;
+}
+
+@keyframes pdf-flash {
+    0%,
+    60% {
+        opacity: 1;
+    }
+    100% {
+        opacity: 0;
+    }
+}
+@keyframes pdf-blink {
+    0%,
+    50% {
+        box-shadow: 0 0 0 3px var(--hl);
+    }
+    100% {
+        box-shadow: 0 0 0 0 transparent;
+    }
+}
+
+/* --- Popovers ---------------------------------------------------------------------------------- */
+
+.pdf-popover {
+    position: absolute;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--bdr-hi);
+    background: var(--panel);
+    box-shadow: var(--shadow-pop);
+    font-size: 12px;
+}
+.pdf-popover--edit {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: 320px;
+    max-width: calc(100% - 16px);
+    padding: 8px;
+}
+.pdf-popover__row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+.pdf-popover__row--end {
+    justify-content: flex-end;
+    gap: 8px;
+}
+.pdf-popover__spacer {
+    flex: 1;
+}
+.pdf-popover__hint {
+    font-size: 10.5px;
+}
+.pdf-popover__btn {
+    min-width: 28px;
+    height: 28px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: 1px solid transparent;
+    color: var(--txt-2);
+    font-family: var(--mono);
+    font-size: 11.5px;
+}
+.pdf-popover__btn:hover {
+    color: var(--amber);
+    border-color: var(--bdr-hi);
+    background: var(--surface-2);
+}
+.pdf-popover__btn.is-on {
+    border-color: var(--amber-line);
+}
+.pdf-popover__comment {
+    width: 100%;
+    min-height: 64px;
+    resize: vertical;
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.pdf-swatch {
+    --hl: var(--hl-yellow);
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--hl);
+    box-shadow: inset 0 0 0 1px #0000002e;
+    flex: none;
+}
+.pdf-swatch--green {
+    --hl: var(--hl-green);
+}
+.pdf-swatch--blue {
+    --hl: var(--hl-blue);
+}
+.pdf-swatch--pink {
+    --hl: var(--hl-pink);
+}
+
+/* --- Highlights panel ------------------------------------------------------------------------ */
+
+.pdf-panel {
+    display: none;
+    width: 300px;
+    flex: none;
+    flex-direction: column;
+    min-height: 0;
+    border-left: 1px solid var(--bdr);
+    background: var(--bg-elev);
+}
+.pdf-view.has-panel .pdf-panel {
+    display: flex;
+}
+.pdf-panel__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px 6px 14px;
+    border-bottom: 1px solid var(--bdr);
+}
+.pdf-panel__list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+.pdf-panel__empty {
+    padding: 14px;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.6;
+}
+.pdf-panel__foot {
+    padding: 8px 14px;
+    border-top: 1px solid var(--bdr);
+    font-size: 11px;
+    line-height: 1.5;
+}
+.pdf-panel__foot a {
+    color: var(--amber);
+}
+.pdf-note {
+    display: grid;
+    gap: 4px;
+    width: 100%;
+    padding: 10px 14px;
+    background: none;
+    border: 0;
+    border-bottom: 1px solid var(--bdr);
+    color: var(--txt);
+    text-align: left;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+}
+.pdf-note:hover,
+.pdf-note:focus-visible {
+    background: var(--surface-2);
+}
+.pdf-note__meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--txt-3);
+    font-size: 11px;
+}
+.pdf-note__meta .pdf-swatch {
+    width: 10px;
+    height: 10px;
+}
+.pdf-note__quote {
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    color: var(--txt-2);
+}
+.pdf-note__comment {
+    color: var(--txt);
+    white-space: pre-wrap;
+}
+.pdf-note__missing {
+    color: var(--rose);
+}
+.pdf-note.is-missing .pdf-note__quote {
+    opacity: 0.7;
+}
+
+@media (max-width: 860px) {
+    .pdf-toolbar {
+        padding: 6px 10px;
+        gap: 4px 8px;
+    }
+    .pdf-find-input {
+        width: 120px;
+    }
+    .pdf-panel {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 20;
+        width: min(320px, 88vw);
+        box-shadow: var(--shadow-float);
+    }
+}
+
+/* --- PDF++ callouts in notes (sidecars) ------------------------------------------------------- */
+
+.note-body .callout[data-callout='pdf'] {
+    --c: #d9a800;
+}
+.note-body .callout[data-callout='pdf'][data-callout-metadata='green'] {
+    --c: var(--green);
+}
+.note-body .callout[data-callout='pdf'][data-callout-metadata='blue'] {
+    --c: var(--blue);
+}
+.note-body .callout[data-callout='pdf'][data-callout-metadata='pink'] {
+    --c: var(--rose);
+}
+
+/* --- ![[paper.pdf#page=3]] embeds ------------------------------------------------------------- */
+
+.note-body .pdf-embed {
+    margin: 0 0 1em;
+    border: 1px solid var(--bdr-hi);
+    border-left: 2px solid var(--rose);
+    background: var(--surface);
+}
+.note-body .pdf-embed__title {
+    display: block;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--bdr);
+    color: var(--rose);
+    font-size: 11px;
+    text-decoration: none;
+    letter-spacing: 0.04em;
+}
+.note-body .pdf-embed__page {
+    display: block;
+    padding: 10px;
+}
+.note-body .pdf-embed__page canvas {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin: 0 auto;
+    background: #fff;
+    box-shadow: 0 1px 3px #0000004d;
+}
+.note-body .pdf-embed__page.is-missing {
+    color: var(--txt-3);
+    font-size: 12px;
+}

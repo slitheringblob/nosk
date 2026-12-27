@@ -1,0 +1,76 @@
+namespace nosk.layout
+
+/// `n` nodes in a ring.
+priv fn ring(n: u64) -> Layout {
+    let src: Vec<u32> = []
+    let dst: Vec<u32> = []
+    for i in 0..n {
+        src.push(i.to_u32())
+        dst.push(((i + 1) % n).to_u32())
+    }
+    Layout.new(n, src, dst, [], [], 1.0)
+}
+
+priv fn gap(l: Layout, a: u64, b: u64) -> f64 { std.f64.hypot(l.x[a] - l.x[b], l.y[a] - l.y[b]) }
+
+/// Two cliques of `k` nodes (0..k and k..2k) joined by one edge.
+priv fn two_groups(k: u64) -> Layout {
+    let src: Vec<u32> = []
+    let dst: Vec<u32> = []
+    for g in 0..2 {
+        for a in 0..k {
+            for b in (a + 1)..k {
+                src.push((g * k + a).to_u32())
+                dst.push((g * k + b).to_u32())
+            }
+        }
+    }
+    src.push(0)
+    dst.push(k.to_u32())
+    Layout.new(2 * k, src, dst, [], [], 1.0)
+}
+
+test "a layout settles with each group together and the groups apart" {
+    let l = two_groups(8)
+    let ticks: u64 = 0
+    while !l.settled() && ticks < 1000 {
+        l.tick()
+        ticks += 1
+    }
+    assert l.settled() && ticks < 400
+    let inside: f64 = 0.0
+    let across: f64 = 0.0
+    for a in 1..8 {
+        inside += gap(l, 0, a) + gap(l, 8, 8 + a)
+        across += gap(l, a, 8 + a)
+    }
+    assert inside / 14.0 < 60.0
+    assert across / 7.0 > 1.5 * (inside / 14.0)
+    for i in 0..l.len() { assert std.f64.is_finite(l.x[i]) && std.f64.is_finite(l.y[i]) }
+}
+
+test "unplaced nodes start next to placed neighbours" {
+    let l = Layout.new(3, [0u32, 1u32], [1u32, 2u32], [500.0, std.f64.NAN], [500.0, std.f64.NAN], 0.3)
+    assert l.x[0] == 500.0 && l.y[0] == 500.0
+    assert gap(l, 0, 1) < 30.0
+    assert std.f64.is_finite(l.x[2])
+    // Started cool, it settles in fewer ticks.
+    assert l.alpha == 0.3
+}
+
+test "a pinned node stays put while the rest move" {
+    let l = ring(10)
+    l.pin(3, 100.0, -50.0)
+    for _ in 0..50 { l.tick() }
+    assert l.x[3] == 100.0 && l.y[3] == -50.0
+    l.unpin(3)
+    l.heat(0.5, 0.0)
+    l.tick()
+    assert l.x[3] != 100.0
+}
+
+test "nodes on top of each other are pushed apart" {
+    let l = Layout.new(4, [], [], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], 1.0)
+    for _ in 0..100 { l.tick() }
+    assert gap(l, 0, 1) > 1.0 && gap(l, 2, 3) > 1.0
+}

@@ -1,0 +1,285 @@
+namespace nosk.graph
+
+// The vault as a graph: every note is a node, and every link or embed that resolves (the way
+// `nosk.links` resolves it) is an edge. Attachments, tags and links to notes that don't exist yet
+// can be nodes too. With a focus note, only what is within a few links of it is kept (the local
+// graph, a breadth-first search with `graph.CsrUnGraph`).
+
+/// No node, or no group.
+pub const NONE: u32 = 4_294_967_295u32
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Note
+    /// A file that isn't a note: an image, a PDF, a drawing.
+    Attachment
+    /// A `#tag`, joined to every note that has it.
+    Tag
+    /// A link target that names no file ([[Not written yet]]).
+    Missing
+}
+
+pub fn NodeKind.to_u8(k: NodeKind) -> u8 {
+    match k {
+        .Note => 0
+        .Attachment => 1
+        .Tag => 2
+        .Missing => 3
+    }
+}
+
+/// What goes in the graph.
+pub struct Options {
+    /// Links to notes that don't exist, as nodes.
+    pub missing: bool = false
+    pub attachments: bool = false
+    pub tags: bool = false
+    /// Nodes with no edges.
+    pub orphans: bool = true
+    /// A note's path, for its local graph: only the nodes within `depth` links of it. "" for the
+    /// whole vault.
+    pub focus: str = ""
+    pub depth: u64 = 1
+}
+
+/// Nodes and edges, as parallel arrays.
+pub struct Graph {
+    pub kinds: Vec<NodeKind> = []
+    /// A note's or attachment's path, a tag (without "#"), or a missing link's target.
+    pub keys: Vec<str> = []
+    /// Each file's top folder, an index into `folders` (`NONE` for tags and missing links).
+    pub folder: Vec<u32> = []
+    /// Each note's most used tag, an index into `tags` (`NONE` when it has none).
+    pub tag: Vec<u32> = []
+    /// Top folders ("" for the vault's root), most nodes first.
+    pub folders: Vec<str> = []
+    /// Tags, most used in the vault first.
+    pub tags: Vec<str> = []
+    /// Edge `i` joins `src[i]` and `dst[i]` (from the linking note); a pair is joined once.
+    pub src: Vec<u32> = []
+    pub dst: Vec<u32> = []
+    /// The focus note's node, or `NONE`.
+    pub focus: u32 = NONE
+}
+
+pub fn Graph.node_count(g: Graph) -> u64 { g.keys.len() }
+
+pub fn Graph.edge_count(g: Graph) -> u64 { g.src.len() }
+
+/// Every node and edge the options allow, before the focus and orphans are applied.
+priv struct Raw {
+    priv kinds: Vec<NodeKind>
+    priv keys: Vec<str>
+    /// The vault-wide rank of each node's most used tag (`NONE` for none).
+    priv tag_rank: Vec<u32>
+    priv src: Vec<u32>
+    priv dst: Vec<u32>
+    /// Node of each file, by path.
+    priv index: Map<str, u32>
+}
+
+/// The graph of `v`.
+pub fn build(mut v: nosk.vault.Vault, opts: Options) -> Graph {
+    let ranked = nosk.search.tags(mut v)
+    v.ready_links()
+    let rank: Map<str, u32> = Map.new()
+    for i in 0..ranked.len() { rank.insert(ranked[i].0.clone(), i.to_u32()) }
+    let raw = everything(v, opts, rank)
+    let n = raw.keys.len()
+    let keep: Vec<bool> = Vec.filled(n, true)
+    let focus = NONE
+    if !opts.focus.is_empty() {
+        let .Some(f) = raw.index.lookup(opts.focus) else { return Graph {} }
+        focus = f
+        keep = within(raw, f, opts.depth)
+    }
+    if !opts.orphans {
+        let degree: Vec<u32> = Vec.filled(n, 0u32)
+        for i in 0..raw.src.len() {
+            let a = raw.src[i].to_u64()
+            let b = raw.dst[i].to_u64()
+            if keep[a] && keep[b] {
+                degree[a] += 1
+                degree[b] += 1
+            }
+        }
+        for i in 0..n {
+            if degree[i] == 0 && i != focus.to_u64() { keep[i] = false }
+        }
+    }
+    select(raw, keep, focus, ranked)
+}
+
+/// Nodes for files (and, if asked, tags and missing links), and an edge for each link.
+priv fn everything(v: nosk.vault.Vault, opts: Options, rank: Map<str, u32>) -> Raw {
+    let kinds: Vec<NodeKind> = []
+    let keys: Vec<str> = []
+    let tag_rank: Vec<u32> = []
+    let index: Map<str, u32> = Map.new()
+    for f in v.files() {
+        if f.kind == .Config || (f.kind == .Other && !opts.attachments) { continue }
+        index.insert(f.path.clone(), keys.len().to_u32())
+        keys.push(f.path.clone())
+        kinds.push(if f.kind == .Note { NodeKind.Note } else { NodeKind.Attachment })
+        tag_rank.push(NONE)
+    }
+    let named: Map<str, u32> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let src: Vec<u32> = []
+    let dst: Vec<u32> = []
+    for doc in v.docs() {
+        let .Some(from) = index.lookup(doc.path) else { continue }
+        tag_rank[from.to_u64()] = best_tag(doc.tags, rank)
+        for i in 0..doc.links.len() {
+            let to = if !doc.targets[i].is_empty() {
+                index.lookup(doc.targets[i]) ?? NONE
+            } else if opts.missing && missing_label(doc.links[i]) is .Some(label) {
+                named_node(mut named, mut kinds, mut keys, mut tag_rank, .Missing, label)
+            } else {
+                NONE
+            }
+            join(mut seen, mut src, mut dst, from, to)
+        }
+        if opts.tags {
+            for t in doc.tags {
+                let to = named_node(mut named, mut kinds, mut keys, mut tag_rank, .Tag, t.clone())
+                join(mut seen, mut src, mut dst, from, to)
+            }
+        }
+    }
+    Raw { kinds, keys, tag_rank, src, dst, index }
+}
+
+/// The most used of a note's tags (its vault-wide rank), the first on ties.
+priv fn best_tag(tags: Vec<str>, rank: Map<str, u32>) -> u32 {
+    let best = NONE
+    for t in tags {
+        let r = rank.lookup(t) ?? NONE
+        if r < best { best = r }
+    }
+    best
+}
+
+/// The node for a tag or a missing link target, made on first use.
+priv fn named_node(mut named: Map<str, u32>, mut kinds: Vec<NodeKind>, mut keys: Vec<str>, mut tag_rank: Vec<u32>, kind: NodeKind, move label: str) -> u32 {
+    // Tags are lowercase already; "#" keeps them apart from link targets.
+    let key = if kind == .Tag { "#$label" } else { std.text.lower(label) }
+    if named.lookup(key) is .Some(n) { return n }
+    let n = keys.len().to_u32()
+    named.insert(key, n)
+    keys.push(label)
+    kinds.push(kind)
+    tag_rank.push(NONE)
+    n
+}
+
+/// What a link that names no file is called: its target without ".md". `.None` for links out
+/// of the vault (https:, mailto:, #heading).
+pub fn missing_label(link: nosk.links.Outgoing) -> Option<str> {
+    let raw = match link.kind {
+        .Wiki => link.target.trim()
+        .Href => {
+            let href = link.target
+            if href.is_empty() || nosk.links.has_scheme(href) || href.starts_with("#") { return .None }
+            let path = if std.bytes.find_byte_opt(href, '#') is .Some(h) { href[..h].clone() } else { href.clone() }
+            nosk.links.normalize(nosk.links.safe_decode(path))
+        }
+    }
+    let label = nosk.links.strip_md(raw)
+    if label.is_empty() { .None } else { .Some(label) }
+}
+
+/// Add the edge a-b unless it's a loop, an end isn't in the graph, or the pair is joined.
+priv fn join(mut seen: Set<u64>, mut src: Vec<u32>, mut dst: Vec<u32>, a: u32, b: u32) {
+    if a == b || a == NONE || b == NONE { return }
+    let lo = std.num.min(a, b).to_u64()
+    let hi = std.num.max(a, b).to_u64()
+    if seen.insert((lo << 32) | hi) {
+        src.push(a)
+        dst.push(b)
+    }
+}
+
+/// The nodes within `depth` edges of `focus`.
+priv fn within(raw: Raw, focus: u32, depth: u64) -> Vec<bool> {
+    let n = raw.keys.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[focus.to_u64()] = true
+    let pairs = Vec.with_capacity<(graph.NodeId, graph.NodeId)>(raw.src.len())
+    for i in 0..raw.src.len() { pairs.push((graph.NodeId.from_u32(raw.src[i]), graph.NodeId.from_u32(raw.dst[i]))) }
+    // Every id is below `n`, so neither call can fail.
+    let tree = try {
+        let g = graph.CsrUnGraph.from_edges(n, pairs.view_of())?
+        g.bfs_tree(graph.NodeId.from_u32(focus))?
+    }
+    let .Ok(t) = tree else { return keep }
+    for i in 0..n {
+        if t.distance(graph.NodeId.from_u32(i.to_u32())) is .Some(d) && d <= depth { keep[i] = true }
+    }
+    keep
+}
+
+/// The kept nodes, renumbered, with their edges and colour groups.
+priv fn select(raw: Raw, keep: Vec<bool>, focus: u32, ranked: Vec<(str, u64)>) -> Graph {
+    let n = raw.keys.len()
+    let at: Vec<u32> = Vec.filled(n, NONE)
+    let g = Graph {}
+    // Top folders, most nodes first.
+    let folder_count: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if !keep[i] { continue }
+        at[i] = g.keys.len().to_u32()
+        g.keys.push(raw.keys[i].clone())
+        g.kinds.push(raw.kinds[i])
+        if raw.kinds[i] is .Note | .Attachment {
+            let top = top_folder(raw.keys[i])
+            let c = folder_count.lookup(top) ?? 0
+            folder_count.insert(top, c + 1)
+        }
+    }
+    let folders = folder_count.into_entries()
+    folders.sort_by { a, b =>
+        match b.1.cmp(a.1) {
+            .Equal => a.0.cmp(b.0)
+            other => other
+        }
+    }
+    let folder_at: Map<str, u32> = Map.new()
+    for i in 0..folders.len() {
+        folder_at.insert(folders[i].0.clone(), i.to_u32())
+        g.folders.push(folders[i].0.clone())
+    }
+    // Tags in vault-wide order, only those a kept note shows.
+    let used: Vec<bool> = Vec.filled(ranked.len(), false)
+    for i in 0..n {
+        if keep[i] && raw.tag_rank[i] != NONE { used[raw.tag_rank[i].to_u64()] = true }
+    }
+    let tag_at: Vec<u32> = Vec.filled(ranked.len(), NONE)
+    for r in 0..ranked.len() {
+        if used[r] {
+            tag_at[r] = g.tags.len().to_u32()
+            g.tags.push(ranked[r].0.clone())
+        }
+    }
+    for i in 0..n {
+        if !keep[i] { continue }
+        let file = raw.kinds[i] is .Note | .Attachment
+        g.folder.push(if file { folder_at.lookup(top_folder(raw.keys[i])) ?? NONE } else { NONE })
+        g.tag.push(if raw.tag_rank[i] == NONE { NONE } else { tag_at[raw.tag_rank[i].to_u64()] })
+    }
+    for i in 0..raw.src.len() {
+        let a = at[raw.src[i].to_u64()]
+        let b = at[raw.dst[i].to_u64()]
+        if a != NONE && b != NONE {
+            g.src.push(a)
+            g.dst.push(b)
+        }
+    }
+    if focus != NONE { g.focus = at[focus.to_u64()] }
+    g
+}
+
+/// The first folder of `path`, "" at the vault's root.
+pub fn top_folder(path: str) -> str {
+    if std.bytes.find_byte_opt(path, '/') is .Some(at) { path[..at].clone() } else { "" }
+}

@@ -1,0 +1,112 @@
+namespace nosk.links
+
+priv fn sample() -> LinkIndex {
+    LinkIndex.new([
+        "Home.md",
+        "Worklog/Nov-25/12Nov25.md",
+        "Projects/Alpha/Plan.md",
+        "Projects/Beta/Plan.md",
+        "Projects/Beta/Notes.md",
+        "attachments/diagram one.png",
+        "Projects/Beta/diagram one.png",
+    ])
+}
+
+priv fn some(s: str) -> Option<str> { .Some(s.clone()) }
+
+test "parse_link_target splits heading and alias" {
+    assert parse_link_target("Plan#Goals|the plan") == LinkTarget {
+        target: "Plan", fragment: .Some("Goals"), alias: .Some("the plan")
+    }
+    assert parse_link_target("#Local") == LinkTarget { target: "", fragment: .Some("Local") }
+}
+
+test "wikilinks find notes by name anywhere, case-insensitively" {
+    let idx = sample()
+    assert idx.resolve_wikilink("12nov25", "Home.md") == some("Worklog/Nov-25/12Nov25.md")
+    assert idx.resolve_wikilink("home", "x.md") == some("Home.md")
+}
+
+test "wikilinks prefer a note in the same folder when names collide" {
+    let idx = sample()
+    assert idx.resolve_wikilink("Plan", "Projects/Beta/Notes.md") == some("Projects/Beta/Plan.md")
+    assert idx.resolve_wikilink("Alpha/Plan", "Home.md") == some("Projects/Alpha/Plan.md")
+}
+
+test "wikilinks resolve attachments with their extension" {
+    let idx = sample()
+    assert idx.resolve_wikilink("diagram one.png", "Home.md") == some("attachments/diagram one.png")
+    assert idx.resolve_wikilink("diagram one.png", "Projects/Beta/Notes.md") == some("Projects/Beta/diagram one.png")
+}
+
+test "missing notes are none and bare #heading links are the source note" {
+    let idx = sample()
+    assert idx.resolve_wikilink("Nope", "Home.md") == .None
+    assert idx.resolve_wikilink("", "Home.md") == some("Home.md")
+}
+
+test "hrefs resolve relative, encoded markdown links" {
+    let idx = sample()
+    assert idx.resolve_href("../Alpha/Plan.md", "Projects/Beta/Notes.md") == some("Projects/Alpha/Plan.md")
+    assert idx.resolve_href("attachments/diagram%20one.png", "Home.md") == some("attachments/diagram one.png")
+    assert idx.resolve_href("Plan.md#Goals", "Projects/Alpha/x.md") == some("Projects/Alpha/Plan.md")
+}
+
+test "hrefs ignore external links and anchors" {
+    let idx = sample()
+    assert idx.resolve_href("https://example.com/Plan.md", "Home.md") == .None
+    assert idx.resolve_href("#top", "Home.md") == .None
+}
+
+test "strict resolution needs an exact path once a folder is named" {
+    let idx = sample()
+    assert idx.resolve_strict("Alpha/Plan", "Home.md", false) == .None
+    assert idx.resolve_strict("Projects/Alpha/Plan", "Home.md", false) == some("Projects/Alpha/Plan.md")
+    assert idx.resolve_strict("Plan.md", "Projects/Beta/Notes.md", true) == some("Projects/Beta/Plan.md")
+    assert idx.resolve_strict("../Alpha/Plan.md", "Projects/Beta/Notes.md", true) == some("Projects/Alpha/Plan.md")
+    assert idx.resolve_strict("../Gone.md", "Projects/Beta/Notes.md", true) == .None
+}
+
+test "files are named like Obsidian" {
+    assert display_name("a/b/Note.md") == "Note"
+    assert display_name("a/pic.png") == "pic.png"
+    assert display_name("Upper.MD") == "Upper"
+}
+
+test "outgoing links skip fenced code" {
+    let links = outgoing_links("See [[Plan#x|p]] and ![[pic.png]] and [n](Notes.md)\n```\n[[Hidden]]\n```")
+    assert links.len() == 3
+    assert links[0] == Outgoing { kind: .Wiki, target: "Plan" }
+    assert links[1] == Outgoing { kind: .Wiki, target: "pic.png" }
+    assert links[2] == Outgoing { kind: .Href, target: "Notes.md" }
+}
+
+test "markdown links may carry a title" {
+    let links = outgoing_links("[a](One.md \"first\") [b](Two.md)")
+    assert links.len() == 2
+    assert links[0].target == "One.md" && links[1].target == "Two.md"
+}
+
+test "normalize folds dot segments" {
+    assert normalize("a/./b/../c") == "a/c"
+    assert normalize("/x//y/") == "x/y"
+    assert normalize("../../z") == "z"
+}
+
+test "only leading slashes are dropped from a wikilink" {
+    let idx = LinkIndex.new(["Folder/Note.md", "Note.md"])
+    assert idx.resolve_wikilink("/Note", "x.md") == some("Note.md")
+    assert idx.resolve_wikilink("Folder/Note/", "x.md") == some("Folder/Note.md")
+    assert idx.resolve_wikilink("//", "x.md") == some("x.md")
+}
+
+test "a folder in a wikilink matches the end of a path, whatever the case" {
+    let idx = LinkIndex.new(["a/X/Note.md", "b/y/Note.md", "c/x/Other.md", "d/x/note", "Deep/er/x/Note.md"])
+    // Ties go to the shortest path: "d/x/note" (a file without an extension) beats "a/X/Note.md".
+    assert idx.resolve_wikilink("x/Note", "Home.md") == some("d/x/note")
+    assert idx.resolve_wikilink("x/Note.md", "Home.md") == some("a/X/Note.md")
+    assert idx.resolve_wikilink("x/note", "Deep/er/x/Here.md") == some("Deep/er/x/Note.md")
+    assert idx.resolve_wikilink("Y/Note.md", "Home.md") == some("b/y/Note.md")
+    assert idx.resolve_wikilink("z/Note", "Home.md") == .None
+    assert idx.resolve_wikilink("x/Other", "Home.md") == some("c/x/Other.md")
+}

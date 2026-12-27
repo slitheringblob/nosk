@@ -1,0 +1,111 @@
+namespace nosk.graph
+
+priv fn sample() -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    v.set("Home.md", .Note, "Start at [[Plan]] and [[Plan|again]]. ![[diagram.png]] [[Someday]] [x](https://e.com)")
+    v.set("Projects/Plan.md", .Note, "---\ntags: [work]\n---\nBack [[Home]]. [idea](Ideas/Idea.md) [[Someday#soon]] #launch")
+    v.set("Projects/Ideas/Idea.md", .Note, "Nothing links out. #work")
+    v.set("Projects/diagram.png", .Other, "")
+    v.set("Lonely.md", .Note, "No links, [[#here]] only.")
+    v.set(".obsidian/app.json", .Config, "{}")
+    v
+}
+
+/// Node index of `key`, or `NONE`.
+priv fn node(g: Graph, key: str) -> u32 {
+    for i in 0..g.keys.len() {
+        if g.keys[i] == key { return i.to_u32() }
+    }
+    NONE
+}
+
+priv fn joined(g: Graph, a: str, b: str) -> bool {
+    let x = node(g, a)
+    let y = node(g, b)
+    for i in 0..g.src.len() {
+        if (g.src[i] == x && g.dst[i] == y) || (g.src[i] == y && g.dst[i] == x) { return true }
+    }
+    false
+}
+
+test "notes are nodes and resolved links are edges, each pair once" {
+    let v = sample()
+    let g = build(mut v, Options {})
+    assert g.keys == ["Home.md", "Lonely.md", "Projects/Ideas/Idea.md", "Projects/Plan.md"]
+    assert g.edge_count() == 2
+    assert joined(g, "Home.md", "Projects/Plan.md")
+    assert joined(g, "Projects/Plan.md", "Projects/Ideas/Idea.md")
+    assert g.focus == NONE
+}
+
+test "attachments, tags and missing links can be nodes" {
+    let v = sample()
+    let g = build(mut v, Options { attachments: true, tags: true, missing: true })
+    assert node(g, "Projects/diagram.png") != NONE
+    assert g.kinds[node(g, "Projects/diagram.png").to_u64()] == .Attachment
+    assert joined(g, "Home.md", "Projects/diagram.png")
+    // [[Someday]] and [[Someday#soon]] are one missing note; the https link is no node.
+    let someday = node(g, "Someday")
+    assert someday != NONE && g.kinds[someday.to_u64()] == .Missing
+    assert joined(g, "Home.md", "Someday") && joined(g, "Projects/Plan.md", "Someday")
+    assert node(g, "https://e.com") == NONE
+    assert g.kinds[node(g, "work").to_u64()] == .Tag
+    assert joined(g, "Projects/Plan.md", "work") && joined(g, "Projects/Ideas/Idea.md", "work")
+    assert joined(g, "Projects/Plan.md", "launch")
+    assert node(g, ".obsidian/app.json") == NONE
+}
+
+test "orphans can be left out" {
+    let v = sample()
+    let g = build(mut v, Options { orphans: false })
+    assert node(g, "Lonely.md") == NONE
+    assert g.node_count() == 3 && g.edge_count() == 2
+}
+
+test "folders and tags group the nodes, biggest first" {
+    let v = sample()
+    let g = build(mut v, Options { attachments: true })
+    assert g.folders == ["Projects", ""]
+    assert g.folder[node(g, "Projects/Plan.md").to_u64()] == 0
+    assert g.folder[node(g, "Home.md").to_u64()] == 1
+    // "work" is on two notes, "launch" on one: Plan.md is coloured by "work".
+    assert g.tags == ["work"]
+    assert g.tag[node(g, "Projects/Plan.md").to_u64()] == 0
+    assert g.tag[node(g, "Home.md").to_u64()] == NONE
+}
+
+test "a local graph keeps what is within depth links of the focus" {
+    let v = sample()
+    let one = build(mut v, Options { focus: "Projects/Ideas/Idea.md", depth: 1 })
+    assert one.keys == ["Projects/Ideas/Idea.md", "Projects/Plan.md"]
+    assert one.focus == 0 && one.edge_count() == 1
+    let two = build(mut v, Options { focus: "Projects/Ideas/Idea.md", depth: 2 })
+    assert two.keys == ["Home.md", "Projects/Ideas/Idea.md", "Projects/Plan.md"]
+    assert two.focus == 1
+    // Through a tag, notes are two steps apart.
+    let tagged = build(mut v, Options { focus: "Projects/Ideas/Idea.md", depth: 1, tags: true })
+    assert node(tagged, "work") != NONE && node(tagged, "Projects/Plan.md") != NONE
+    assert build(mut v, Options { focus: "Gone.md" }).node_count() == 0
+    let alone = build(mut v, Options { focus: "Lonely.md", depth: 3, orphans: false })
+    assert alone.keys == ["Lonely.md"]
+}
+
+test "edits change the graph" {
+    let v = sample()
+    assert !joined(build(mut v, Options {}), "Lonely.md", "Home.md")
+    v.set("Lonely.md", .Note, "Now [[Home]].")
+    assert joined(build(mut v, Options {}), "Lonely.md", "Home.md")
+    // A new note makes a missing link resolve.
+    v.set("Someday.md", .Note, "")
+    let g = build(mut v, Options { missing: true })
+    assert g.kinds[node(g, "Someday.md").to_u64()] == .Note
+    assert node(g, "Someday") == NONE && joined(g, "Home.md", "Someday.md")
+    assert v.remove("Projects/Plan.md")
+    assert !joined(build(mut v, Options {}), "Home.md", "Projects/Plan.md")
+}
+
+test "missing links are named by their target" {
+    assert missing_label(nosk.links.Outgoing { kind: .Href, target: "../Gone.md#x" }) == .Some("Gone")
+    assert missing_label(nosk.links.Outgoing { kind: .Href, target: "mailto:a@b.c" }) == .None
+    assert missing_label(nosk.links.Outgoing { kind: .Wiki, target: " Folder/Later.md " }) == .Some("Folder/Later")
+}

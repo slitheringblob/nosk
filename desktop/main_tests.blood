@@ -1,0 +1,15 @@
+namespace desk
+
+test "arguments" {
+    let a = parse_args(["/tmp/vault", "--no-window", "--port", "47300", "--app-dir", "../frontend"])?
+    assert a.folder == "/tmp/vault"
+    assert !a.window
+    assert a.port == 47300u16
+    assert a.app_dir == "../frontend"
+    let d = parse_args([])?
+    assert d.folder == ""
+    assert d.window
+    assert d.port == DEFAULT_PORT
+    let bad = try { let _ = parse_args(["--bogus"])?; false } catch { std.Malformed { .. } => true }
+    assert bad
+}

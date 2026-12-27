@@ -16,8 +16,12 @@ import {
     newExcalidrawMarkdownTemplate,
 } from './excalidraw.js';
 import { GitHub, GitHubError, OfflineError } from './github.js';
-import { LinkIndex, displayName, outgoingLinks, parseLinkTarget } from './links.js';
+import { VaultGraph } from './graph.js';
+import { LinkIndex, displayName, parseLinkTarget } from './links.js';
+import { LocalApi, LocalError, LocalSync, isLocalApp } from './local.js';
 import { Palette } from './palette.js';
+import { withSidecarMoves } from './pdf-annotations.js';
+import { PdfView } from './pdf-view.js';
 import { hydrate, noteHref, noteTags, renderNote } from './render.js';
 import { VaultSearch } from './search.js';
 import { VaultStore } from './store.js';
@@ -224,6 +228,7 @@ export function parseRoute(hash) {
     if (tag) return { name: 'tag', tag: safeDecode(tag[1]) };
     if (route === '/today') return { name: 'today' };
     if (route === '/capture') return { name: 'capture' };
+    if (route === '/graph') return { name: 'graph' };
     return { name: 'home' };
 }
 
@@ -285,6 +290,10 @@ class VaultApp {
 
     async start() {
         theme.watch();
+        if (isLocalApp()) {
+            await this.startLocal();
+            return;
+        }
         showDesktopModeHint();
         if ('serviceWorker' in navigator && location.protocol !== 'file:') {
             navigator.serviceWorker.register('sw.js').catch(() => {});
@@ -292,6 +301,265 @@ class VaultApp {
         this.connection = await this.store.getMeta('connection');
         if (this.connection) await this.boot();
         else this.showSetup();
+    }
+
+    // ------------------------------------------------------------ desktop app
+
+    /**
+     * The desktop app (desktop/): the vault is a folder on this machine. Open the one the app
+     * has open, else a GitHub connection made in this window, else let the user pick a folder.
+     */
+    async startLocal() {
+        this.localApi = new LocalApi();
+        let state;
+        try {
+            state = await this.localApi.state();
+        } catch (error) {
+            this.showLocalProblem(error);
+            return;
+        }
+        if (state.root) {
+            await this.openLocal(state);
+            return;
+        }
+        this.connection = await this.store.getMeta('connection');
+        if (this.connection) await this.boot();
+        else this.showLocalSetup(state);
+    }
+
+    async openLocal(state) {
+        this.connection = {
+            local: true,
+            mode: state.mode,
+            path: state.root,
+            owner: '',
+            repo: state.name,
+            branch: state.git?.branch || '',
+        };
+        await this.boot();
+    }
+
+    showLocalProblem(error) {
+        $('app').hidden = true;
+        const setup = $('setup');
+        setup.hidden = false;
+        setup.replaceChildren(
+            el(
+                'div',
+                { className: 'setup__card' },
+                el('div', { className: 'brand brand--large' }, 'nosk'),
+                el('p', { className: 'form-error', role: 'alert' }, error.message),
+            ),
+        );
+    }
+
+    /** Pick the vault: a plain folder, or a git repository nosk commits and syncs. */
+    async showLocalSetup(state, { reason = '' } = {}) {
+        $('app').hidden = true;
+        const setup = $('setup');
+        setup.hidden = false;
+        let mode = 'folder';
+        const error = el('p', { className: 'form-error', role: 'alert' }, reason);
+        const pathInput = el('input', {
+            name: 'path',
+            required: true,
+            value: state.vaults?.[0]?.path || `${state.home}/notes`,
+            autocomplete: 'off',
+            spellcheck: false,
+        });
+        const modeButtons = [
+            ['folder', 'local folder'],
+            ['git', 'git repo'],
+        ].map(([value, label]) => {
+            const button = el('button', { type: 'button', className: value === mode ? 'is-active' : '' }, label);
+            button.addEventListener('click', () => setMode(value));
+            return button;
+        });
+        const modeHelp = el('p', { className: 'muted' });
+        const setMode = (value) => {
+            mode = value;
+            modeButtons.forEach((b, i) => b.classList.toggle('is-active', ['folder', 'git'][i] === value));
+            modeHelp.textContent =
+                value === 'git'
+                    ? 'Edits are committed and synced with the repo’s remote a few seconds after you stop typing, using your git login.'
+                    : 'Notes are plain files in this folder. Nothing leaves this machine.';
+        };
+        setMode(mode);
+        const browser = el('ul', { className: 'folder-browser' });
+        const browse = async (path) => {
+            try {
+                const listing = await this.localApi.dirs(path);
+                const row = (label, target, title = '') => {
+                    const button = el('button', { type: 'button', title }, label);
+                    button.addEventListener('click', () => {
+                        pathInput.value = target;
+                        browse(target);
+                    });
+                    return el('li', {}, button);
+                };
+                browser.replaceChildren(
+                    ...(listing.parent ? [row('../', listing.parent, listing.parent)] : []),
+                    ...listing.dirs.map((name) =>
+                        row(`${name}/`, `${listing.path === '/' ? '' : listing.path}/${name}`),
+                    ),
+                );
+                if (listing.exists) setMode(listing.git ? 'git' : 'folder');
+            } catch (failure) {
+                error.textContent = failure.message;
+            }
+        };
+        const submit = el('button', { type: 'submit', className: 'btn btn-primary btn-block' }, 'open vault');
+        const form = el(
+            'form',
+            { className: 'form' },
+            el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'folder'), pathInput),
+            browser,
+            el('div', { className: 'segmented' }, ...modeButtons),
+            modeHelp,
+            error,
+            submit,
+        );
+        const open = async (path, chosen, create) => {
+            error.textContent = '';
+            submit.disabled = true;
+            try {
+                const opened = await this.localApi.open(path, chosen, create);
+                setup.hidden = true;
+                await this.openLocal(opened);
+            } catch (failure) {
+                if (failure instanceof LocalError && /doesn't exist/.test(failure.message) && chosen === 'folder') {
+                    if (
+                        await confirmDialog(`${failure.message.replace(/\.$/, '')}. Create it?`, {
+                            confirmLabel: 'Create',
+                        })
+                    )
+                        return open(path, chosen, true);
+                }
+                error.textContent = failure.message;
+            } finally {
+                submit.disabled = false;
+            }
+        };
+        form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            open(pathInput.value.trim(), mode, false);
+        });
+        pathInput.addEventListener('change', () => browse(pathInput.value.trim()));
+
+        // Clone: a git URL and where to put it.
+        const urlInput = el('input', {
+            name: 'clone-url',
+            placeholder: 'git@github.com:you/vault.git',
+            autocomplete: 'off',
+            spellcheck: false,
+        });
+        const destInput = el('input', {
+            name: 'clone-dest',
+            placeholder: `${state.home}/notes/vault`,
+            autocomplete: 'off',
+            spellcheck: false,
+        });
+        urlInput.addEventListener('input', () => {
+            const name = urlInput.value
+                .trim()
+                .replace(/\.git$/, '')
+                .split(/[/:]/)
+                .pop();
+            if (name) destInput.placeholder = `${state.home}/notes/${name}`;
+        });
+        const cloneError = el('p', { className: 'form-error', role: 'alert' });
+        const cloneButton = el('button', { type: 'submit', className: 'btn btn-ghost btn-block' }, 'clone and open');
+        const cloneForm = el(
+            'form',
+            { className: 'form' },
+            el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'repo url'), urlInput),
+            el('label', { className: 'field' }, el('span', { className: 'eyebrow' }, 'into'), destInput),
+            cloneError,
+            cloneButton,
+        );
+        cloneForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            cloneError.textContent = '';
+            cloneButton.disabled = true;
+            cloneButton.textContent = 'cloning…';
+            try {
+                const opened = await this.localApi.clone(
+                    urlInput.value.trim(),
+                    destInput.value.trim() || destInput.placeholder,
+                );
+                setup.hidden = true;
+                await this.openLocal(opened);
+            } catch (failure) {
+                cloneError.textContent = failure.message;
+            } finally {
+                cloneButton.disabled = false;
+                cloneButton.textContent = 'clone and open';
+            }
+        });
+
+        const recent = (state.vaults || []).map((v) => {
+            const button = el(
+                'button',
+                { type: 'button', className: 'btn btn-ghost btn-sm', title: v.path },
+                `${v.name || v.path} · ${v.mode === 'git' ? 'git' : 'folder'}`,
+            );
+            button.addEventListener('click', () => open(v.path, v.mode, false));
+            return button;
+        });
+        const github = el(
+            'button',
+            { type: 'button', className: 'link-btn' },
+            'connect to GitHub with a token instead',
+        );
+        github.addEventListener('click', () => this.showSetup());
+        setup.replaceChildren(
+            el(
+                'div',
+                { className: 'setup__card' },
+                el(
+                    'div',
+                    { className: 'brand brand--large' },
+                    'nosk',
+                    el('span', { className: 'cursor', ariaHidden: 'true' }),
+                ),
+                el(
+                    'div',
+                    { className: 'eyebrow' },
+                    '~/open ',
+                    el('span', { className: 'accent' }, '●'),
+                    ' a vault on this machine',
+                ),
+                el(
+                    'p',
+                    { className: 'setup__lead' },
+                    'Pick a folder of notes (an Obsidian vault works as is). nosk reads and writes the files directly.',
+                ),
+                recent.length ? el('div', { className: 'setup__recent' }, ...recent) : null,
+                form,
+                el('div', { className: 'section-label eyebrow' }, 'or clone a git repo'),
+                cloneForm,
+                github,
+            ),
+        );
+        browse(pathInput.value.trim());
+        pathInput.focus();
+    }
+
+    /** Close the vault and go back to the chooser (the folder stays as it is). */
+    async switchVault() {
+        this.sync?.stop();
+        this.sync = null;
+        const state = await this.localApi.close();
+        this.connection = null;
+        location.hash = '';
+        this.showLocalSetup(state);
+    }
+
+    /** The vault's name and where it lives, for headers. */
+    vaultLabel() {
+        const c = this.connection;
+        if (c.local) return { title: c.repo, detail: c.mode === 'git' ? c.branch || 'git' : 'folder', where: c.path };
+        return { title: `${c.owner}/${c.repo}`, detail: c.branch, where: `${c.owner}/${c.repo} · ${c.branch}` };
     }
 
     // ------------------------------------------------------------ connecting
@@ -450,17 +718,26 @@ class VaultApp {
     async boot() {
         $('app').hidden = false;
         $('setup').hidden = true;
-        const { owner, repo, branch, token } = this.connection;
-        this.github = new GitHub({ token, owner, repo });
         this.sync?.stop();
-        this.sync = new VaultSync({ store: this.store, github: this.github, branch });
+        if (this.connection.local) {
+            this.github = null;
+            this.sync = new LocalSync({ api: this.localApi, mode: this.connection.mode });
+            await this.sync.load();
+        } else {
+            const { owner, repo, branch, token } = this.connection;
+            this.github = new GitHub({ token, owner, repo });
+            this.sync = new VaultSync({ store: this.store, github: this.github, branch });
+        }
         this.search = new VaultSearch({ allFiles: () => this.sync.files() });
+        this.graph?.stop();
+        this.graph = new VaultGraph({ sync: this.sync, search: this.search });
         this.sync.beforeSync = () => {
             this.editor?.flush();
             this.excalidraw?.flush();
         };
-        $('vault-name').textContent = `${owner}/${repo}`;
-        $('vault-name').title = `${owner}/${repo} · ${branch}`;
+        const label = this.vaultLabel();
+        $('vault-name').textContent = label.title;
+        $('vault-name').title = label.where;
         if (!this.bound) this.bindUI();
         await this.reloadFiles();
         this.sync.on('state', ({ state, error }) => this.showSyncState(state, error));
@@ -533,6 +810,12 @@ class VaultApp {
             } else if (event.altKey && key === 'd') {
                 event.preventDefault();
                 this.openToday();
+            } else if (event.altKey && (key === 'g' || event.code === 'KeyG')) {
+                event.preventDefault();
+                location.hash = '#/graph';
+            } else if (event.altKey && (key === 'l' || event.code === 'KeyL')) {
+                event.preventDefault();
+                this.graph?.toggleLocal();
             } else if (event.key === '/' && !isEditableTarget(event.target) && !this.palette.isOpen) {
                 event.preventDefault();
                 this.openSearch();
@@ -591,6 +874,8 @@ class VaultApp {
         ) {
             return;
         }
+        // An open PDF redraws its highlights when its sidecar note changed.
+        this.pdf?.onVaultChanged(touched);
         // Re-render what's on screen if it changed, or if the first download just finished.
         if (route.name !== 'note' || touched.has(route.path) || !this.current?.sha)
             await this.route({ keepScroll: true });
@@ -598,7 +883,7 @@ class VaultApp {
 
     /** A local edit was saved: refresh the tree only when the set of edited files changed. */
     async onLocal() {
-        const pending = (await this.store.allPending()).map((e) => `${e.path}${e.text === null ? ':x' : ''}`);
+        const pending = await this.sync.pendingShape();
         const files = await this.sync.files();
         const key = files
             .filter((f) => f.dirty)
@@ -606,6 +891,8 @@ class VaultApp {
             .join('|');
         const shape = `${key}#${files.length}#${pending.join('|')}`;
         if (shape === this.localShape) {
+            // Same files, new text: search still has to see the new words (it reloads lazily).
+            this.search.invalidate();
             this.showDirtyMarker();
             return;
         }
@@ -636,6 +923,14 @@ class VaultApp {
 
     onSyncError(error) {
         if (error instanceof OfflineError) return;
+        if (error instanceof LocalError) {
+            if (error.status === 0 || this.sync?.state === 'offline') return;
+            toast(error.status === 401 ? error.message : `Sync failed: ${error.message}`, {
+                type: 'error',
+                timeout: 8000,
+            });
+            return;
+        }
         if (error instanceof GitHubError && this.sync.state === 'readonly') {
             toast("Your edits are saved on this device, but the token can't write to the repo.", {
                 type: 'error',
@@ -661,6 +956,10 @@ class VaultApp {
     }
 
     showSyncState(state, error) {
+        if (this.connection?.local) {
+            this.showLocalState(state, error);
+            return;
+        }
         const pill = $('sync-status');
         const pending = this.sync.pendingCount;
         pill.dataset.state = state === 'auth' || state === 'readonly' ? 'error' : state;
@@ -686,6 +985,43 @@ class VaultApp {
                     : this.sync.lastPull
                       ? `Checked GitHub ${formatRelativeTime(this.sync.lastPull)}. Click to sync now.`
                       : 'Click to sync now';
+    }
+
+    /** The pill in the desktop app: saved to disk, and in git mode how far the remote is. */
+    showLocalState(state, error) {
+        const pill = $('sync-status');
+        const git = this.connection.mode === 'git';
+        const pending = this.sync.pendingCount;
+        pill.dataset.state = state;
+        const label = pill.querySelector('.sync-status__label');
+        const info = this.sync.info;
+        if (!git) {
+            label.textContent = state === 'offline' || state === 'error' ? 'not running' : 'saved';
+            pill.title =
+                state === 'offline' || state === 'error'
+                    ? error?.message || 'nosk stopped'
+                    : `Every edit is saved to ${this.connection.path} as you type.`;
+            return;
+        }
+        const labels = {
+            idle: 'synced',
+            pending: `${pending} to sync`,
+            syncing: 'syncing',
+            offline: pending ? `offline · ${pending}` : 'offline',
+            error: 'error',
+        };
+        label.textContent = labels[state] || state;
+        const branch = info?.upstream || info?.branch || 'the remote';
+        pill.title =
+            state === 'error'
+                ? `Saved to disk. ${error?.message || 'Sync failed'}`
+                : state === 'offline'
+                  ? `Saved and committed on this machine. Can't reach ${branch}; will sync when it's back.`
+                  : state === 'pending'
+                    ? `Saved to disk. Committing and syncing with ${branch} shortly. Click to sync now.`
+                    : info && !info.upstream
+                      ? 'Saved and committed. This repository has no remote to sync with.'
+                      : `In step with ${branch}. Click to sync now.`;
     }
 
     showProgress(done, total) {
@@ -716,12 +1052,14 @@ class VaultApp {
         if (route.name === 'note') await this.showFile(route.path, route.fragment);
         else if (route.name === 'folder') await this.showFolder(route.path);
         else if (route.name === 'tag') await this.showTag(route.tag);
+        else if (route.name === 'graph') await this.showGraph();
         else await this.showHome();
         if (keepScroll) window.scrollTo(0, scroll);
     }
 
     beginView(title) {
         this.renderSeq += 1;
+        this.graph?.leave();
         if (this.editor) {
             this.editor.flush();
             this.editor = null;
@@ -732,9 +1070,13 @@ class VaultApp {
             this.excalidraw = null;
             this.excalidrawPath = null;
         }
+        if (this.pdf) {
+            this.pdf.destroy();
+            this.pdf = null;
+        }
         document.title = title ? `${title} · nosk` : 'nosk';
         const view = $('view');
-        view.classList.remove('view--excalidraw');
+        view.classList.remove('view--excalidraw', 'view--pdf');
         view.replaceChildren();
         window.scrollTo(0, 0);
         return { view, seq: this.renderSeq };
@@ -746,18 +1088,20 @@ class VaultApp {
         const { view } = this.beginView('');
         this.setCrumbs('');
         const notes = this.files.filter((f) => f.kind === 'note');
-        const { owner, repo, branch } = this.connection;
+        const local = this.connection.local;
+        const label = this.vaultLabel();
         const recent = readRecent().filter((path) => this.files.some((f) => f.path === path));
-        const pulledAt = await this.store.getMeta('pulledAt');
+        const pulledAt = await this.sync.pulledAt();
+        const where = local ? `in ${label.where}` : 'on this device';
         const home = el(
             'section',
             { className: 'welcome' },
             el(
                 'div',
                 { className: 'eyebrow' },
-                `~/${owner}/${repo} `,
+                `~/${label.title} `,
                 el('span', { className: 'accent' }, '●'),
-                ` ${branch}`,
+                ` ${label.detail}`,
             ),
             el(
                 'h1',
@@ -771,11 +1115,13 @@ class VaultApp {
                 'p',
                 { className: 'hero-sub' },
                 notes.length
-                    ? `${notes.length} notes and ${this.files.length - notes.length} other files on this device${pulledAt ? `, synced ${formatRelativeTime(pulledAt)}` : ''}.`
-                    : 'Downloading your vault to this device…',
+                    ? `${notes.length} notes and ${this.files.length - notes.length} other files ${where}${pulledAt && !local ? `, synced ${formatRelativeTime(pulledAt)}` : ''}.`
+                    : local
+                      ? `No notes in ${label.where} yet. Press Alt+N to write the first one.`
+                      : 'Downloading your vault to this device…',
             ),
         );
-        if (!notes.length) {
+        if (!notes.length && !local) {
             home.append(
                 el(
                     'div',
@@ -864,6 +1210,15 @@ class VaultApp {
         }
         view.append(home);
         this.markShortcuts(view);
+    }
+
+    /** #/graph: every note and how they link (graph.js). */
+    async showGraph() {
+        this.current = null;
+        this.tree.setActive(null);
+        const { view } = this.beginView('graph');
+        this.setCrumbs('', { extra: 'graph' });
+        await this.graph.showGlobal(view, { current: readRecent()[0] ?? null });
     }
 
     async showTag(tag) {
@@ -1003,9 +1358,14 @@ class VaultApp {
     }
 
     async showFile(path, fragment) {
-        const [file, edit] = await Promise.all([this.store.getFile(path), this.store.getPending(path)]);
+        const { file, edit } = await this.sync.entry(path);
         const exists = edit ? edit.text !== null : Boolean(file);
         const kind = file?.kind || edit?.kind || kindOf(path);
+        // A link to another page of the PDF that's open: just scroll there.
+        if (kind === 'pdf' && this.pdf?.showing(path, file?.sha ?? edit?.blobSha ?? null)) {
+            this.pdf.go(fragment);
+            return;
+        }
         const isDrawingPath = isExcalidrawPath(path);
         let editing = (kind === 'note' || isDrawingPath) && exists && this.editNext === path;
         const showSource = exists && this.sourceNext === path;
@@ -1038,6 +1398,7 @@ class VaultApp {
             return;
         }
         pushRecent(path);
+        this.graph?.noteOpened(path, kind);
 
         if (kind === 'note' || isDrawingPath) {
             const text = await this.sync.text(path).catch(() => null);
@@ -1124,8 +1485,18 @@ class VaultApp {
         }
 
         const actions = this.fileActions(path, kind, editing, Boolean(edit));
+        if ((file || edit?.blobSha) && kind === 'pdf') {
+            this.pdf = new PdfView({
+                path,
+                sha: file?.sha ?? edit?.blobSha ?? null,
+                sync: this.sync,
+                links: this.links,
+            });
+            await this.pdf.mount({ view, article, header, actions, fragment });
+            return;
+        }
         header.append(actions);
-        if ((file || edit?.blobSha) && (kind === 'image' || kind === 'pdf')) {
+        if ((file || edit?.blobSha) && kind === 'image') {
             const holder = el(
                 'div',
                 { className: `file-view file-view--${kind}` },
@@ -1136,10 +1507,8 @@ class VaultApp {
                 const url = await this.sync.blobUrl(path);
                 if (seq !== this.renderSeq) return;
                 const isSvg = mimeOf(path) === 'image/svg+xml';
-                const imgEl = kind === 'image' ? el('img', { src: url, alt: displayName(path) }) : null;
-                if (imgEl) {
-                    imgEl.addEventListener('click', () => this.openImageLightbox(imgEl, path));
-                }
+                const imgEl = el('img', { src: url, alt: displayName(path) });
+                imgEl.addEventListener('click', () => this.openImageLightbox(imgEl, path));
                 const viewActions = el(
                     'div',
                     { className: 'file-view__actions' },
@@ -1157,10 +1526,7 @@ class VaultApp {
                           )
                         : null,
                 );
-                holder.replaceChildren(
-                    kind === 'image' ? imgEl : el('iframe', { src: url, title: displayName(path) }),
-                    viewActions,
-                );
+                holder.replaceChildren(imgEl, viewActions);
             } catch {
                 holder.replaceChildren(
                     el('div', { className: 'notice' }, "Couldn't download this file. It will load when you're online."),
@@ -1355,6 +1721,7 @@ class VaultApp {
                 ),
             );
         }
+        if (kind === 'note' && !excalidraw && this.graph) row.append(this.graph.localButton());
         if (dirty) row.append(this.unsyncedLabel());
         const more = el(
             'button',
@@ -1371,12 +1738,17 @@ class VaultApp {
         return [
             { label: 'Rename', icon: '✎', onSelect: () => this.renameFile(path) },
             { label: 'Move to…', icon: '→', onSelect: () => this.moveTo(path) },
-            {
-                label: 'View on GitHub',
-                icon: '↗',
-                disabled: !file?.sha || file.dirty,
-                onSelect: () => window.open(this.github.webUrl(path, this.connection.branch), '_blank', 'noopener'),
-            },
+            ...(this.github
+                ? [
+                      {
+                          label: 'View on GitHub',
+                          icon: '↗',
+                          disabled: !file?.sha || file.dirty,
+                          onSelect: () =>
+                              window.open(this.github.webUrl(path, this.connection.branch), '_blank', 'noopener'),
+                      },
+                  ]
+                : []),
             { separator: true },
             { label: 'Delete', icon: '×', danger: true, onSelect: () => this.deleteFile(path) },
         ];
@@ -1892,6 +2264,9 @@ class VaultApp {
         if (this.draftPath && moves.some((m) => m.from === this.draftPath)) this.keepDraft();
         if (this.editor) await this.editor.flush();
         await this.reloadFiles();
+        // A PDF's highlights note (paper.pdf.annotations.md) moves with it.
+        const asked = moves.length;
+        moves = withSidecarMoves(moves, this.files);
         const leaving = new Set(moves.map((m) => m.from.toLowerCase()));
         const clash = moves.find((m) => this.exists(m.to) && !leaving.has(m.to.toLowerCase()));
         if (clash) {
@@ -1932,7 +2307,7 @@ class VaultApp {
         else await this.route({ keepScroll: true });
         const fixed = rewrites.filter((r) => r.others).length;
         const links = fixed ? `updated links in ${fixed} note${fixed === 1 ? '' : 's'}` : '';
-        const renamed = !folder && moves.length === 1 && parentOf(moves[0].from) === parentOf(moves[0].to);
+        const renamed = !folder && asked === 1 && parentOf(moves[0].from) === parentOf(moves[0].to);
         // A rename shows in the title; only say something if other notes changed too.
         if (renamed) {
             if (links) toast(`Renamed; ${links}.`, { type: 'success' });
@@ -2056,7 +2431,7 @@ class VaultApp {
     }
 
     async showBacklinks(article, path, seq) {
-        const hits = await this.search.backlinks(path, this.links, outgoingLinks);
+        const hits = await this.search.backlinks(path);
         if (seq !== this.renderSeq || !hits.length) return;
         article.append(
             el(
@@ -2088,15 +2463,18 @@ class VaultApp {
                     : readRecent()
                           .map((path) => this.files.find((f) => f.path === path))
                           .filter(Boolean);
-                return files.map((file) => ({
-                    icon: file.kind === 'note' ? '·' : '◇',
-                    label: displayName(file.path),
-                    snippet: file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '',
-                    kind: query ? '' : 'recent',
-                    run: () => {
-                        location.hash = noteHref(file.path);
-                    },
-                }));
+                return [
+                    ...(this.graph?.commands(query) ?? []),
+                    ...files.map((file) => ({
+                        icon: file.kind === 'note' ? '·' : '◇',
+                        label: displayName(file.path),
+                        snippet: file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '',
+                        kind: query ? '' : 'recent',
+                        run: () => {
+                            location.hash = noteHref(file.path);
+                        },
+                    })),
+                ];
             },
         });
     }
@@ -2119,10 +2497,62 @@ class VaultApp {
         });
     }
 
+    /** The vault section of Settings in the desktop app. */
+    async localSettings(close, syncNow) {
+        const git = this.connection.mode === 'git';
+        const info = git ? await this.sync.api.git().catch(() => null) : null;
+        const switchVault = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, 'switch vault');
+        switchVault.addEventListener('click', () => {
+            close();
+            this.switchVault();
+        });
+        const rescan = el('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, 're-read the folder');
+        rescan.addEventListener('click', () => {
+            close();
+            this.sync.pull({ force: true }).catch((error) => this.onSyncError(error));
+        });
+        const kv = [
+            el('dt', {}, 'folder'),
+            el('dd', {}, el('code', {}, this.connection.path)),
+            el('dt', {}, 'mode'),
+            el('dd', {}, git ? 'git repo (commits and syncs as you write)' : 'local folder'),
+            el('dt', {}, 'files'),
+            el('dd', {}, `${this.files.length}`),
+        ];
+        if (info) {
+            kv.push(
+                el('dt', {}, 'branch'),
+                el('dd', {}, info.upstream ? `${info.branch} → ${info.upstream}` : `${info.branch} (no remote)`),
+                el('dt', {}, 'status'),
+                el(
+                    'dd',
+                    {},
+                    [
+                        info.dirty ? `${info.dirty} uncommitted` : 'all committed',
+                        info.ahead ? `${info.ahead} to push` : '',
+                        info.behind ? `${info.behind} to pull` : '',
+                    ]
+                        .filter(Boolean)
+                        .join(' · '),
+                ),
+            );
+        }
+        return [
+            el('dl', { className: 'kv' }, ...kv),
+            el(
+                'div',
+                { className: 'modal__actions modal__actions--start' },
+                ...(git ? [syncNow] : []),
+                rescan,
+                switchVault,
+            ),
+        ];
+    }
+
     openSettings() {
         modal('Settings', async (body, close) => {
-            const { owner, repo, branch } = this.connection;
-            const pulledAt = await this.store.getMeta('pulledAt');
+            const { owner, repo, branch, local } = this.connection;
+            const pulledAt = await this.sync.pulledAt();
             const estimate = await navigator.storage?.estimate?.().catch(() => null);
             const themeButtons = ['system', 'dark', 'light'].map((value) => {
                 const button = el(
@@ -2241,8 +2671,7 @@ class VaultApp {
                 location.hash = '';
                 this.showSetup();
             });
-            body.append(
-                el('div', { className: 'section-label eyebrow' }, 'vault'),
+            const githubVault = () => [
                 el(
                     'dl',
                     { className: 'kv' },
@@ -2272,6 +2701,10 @@ class VaultApp {
                         : null,
                 ),
                 el('div', { className: 'modal__actions modal__actions--start' }, syncNow, redownload, token),
+            ];
+            body.append(
+                el('div', { className: 'section-label eyebrow' }, 'vault'),
+                ...(local ? await this.localSettings(close, syncNow) : githubVault()),
                 el('div', { className: 'section-label eyebrow' }, 'daily notes'),
                 el(
                     'div',
@@ -2292,13 +2725,17 @@ class VaultApp {
                 el('div', { className: 'segmented' }, ...themeButtons),
                 el('div', { className: 'section-label eyebrow' }, 'palette'),
                 el('div', { className: 'segmented' }, ...paletteButtons),
-                el('div', { className: 'section-label eyebrow' }, 'device'),
-                el(
-                    'p',
-                    { className: 'muted' },
-                    'Disconnecting removes the token and the downloaded notes from this browser only.',
-                ),
-                el('div', { className: 'modal__actions modal__actions--start' }, disconnect),
+                ...(local
+                    ? []
+                    : [
+                          el('div', { className: 'section-label eyebrow' }, 'device'),
+                          el(
+                              'p',
+                              { className: 'muted' },
+                              'Disconnecting removes the token and the downloaded notes from this browser only.',
+                          ),
+                          el('div', { className: 'modal__actions modal__actions--start' }, disconnect),
+                      ]),
             );
         });
     }

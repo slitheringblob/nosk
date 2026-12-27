@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=nosk
+GenericName=Notes
+Comment=Your notes and research, linked, on this machine
+Exec=nosk %f
+Icon=nosk
+Terminal=false
+Categories=Office;Utility;
+Keywords=notes;markdown;obsidian;wiki;research;zettelkasten;
+StartupWMClass=nosk
+StartupNotify=true

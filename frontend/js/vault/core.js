@@ -1,0 +1,405 @@
+// nosk's core, written in Blood (`core/`) and compiled to WebAssembly (`nosk.wasm`). This file
+// only moves bytes: strings go in as UTF-8, results come back the same way. Every decision about
+// links, merging, daily notes, search, highlighting, the graph and its layout is made in Blood.
+//
+// Calling convention (see core/abi.blood): a `[u8]` parameter is (pointer, length); a call that
+// returns data writes into an output buffer and returns its full length, so when that is more than
+// the buffer holds we grow it and call again. Lists come back as fields: u32 length, then bytes.
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const NONE = -1;
+const BAD_HANDLE = -2;
+const BAD_UTF8 = -3;
+
+// A variable, not a literal: bundlers (Vite, under vitest) rewrite `new URL('literal', import.meta.url)`.
+const WASM = '../../nosk.wasm';
+
+async function instantiate() {
+    const url = new URL(WASM, import.meta.url);
+    if (url.protocol === 'file:') {
+        // Tests (Node) read the file directly.
+        const { readFile } = await import('node:fs/promises');
+        return WebAssembly.instantiate(await readFile(url));
+    }
+    if (WebAssembly.instantiateStreaming) {
+        try {
+            return await WebAssembly.instantiateStreaming(fetch(url));
+        } catch {
+            // Served without application/wasm: fall through to the buffered path.
+        }
+    }
+    const response = await fetch(url);
+    return WebAssembly.instantiate(await response.arrayBuffer());
+}
+
+class Core {
+    constructor(exports) {
+        this.x = exports;
+        this.x.__wasm_call_ctors?.();
+        this.outCap = 64 * 1024;
+        this.outPtr = this.alloc(this.outCap);
+    }
+
+    alloc(size) {
+        const ptr = this.x.blood_alloc(Math.max(size, 1), 16) >>> 0;
+        if (!ptr) throw new Error('nosk core: out of memory');
+        return ptr;
+    }
+
+    /** Copy strings (UTF-8) and byte arrays into wasm memory; call `fn` with (ptr, len) pairs. */
+    withArgs(values, fn) {
+        let cap = 0;
+        for (const v of values) cap += typeof v === 'string' ? v.length * 3 : v.length;
+        const base = cap ? this.alloc(cap) : 0;
+        try {
+            const spans = [];
+            let at = base;
+            for (const v of values) {
+                const memory = new Uint8Array(this.x.memory.buffer);
+                let len;
+                if (typeof v === 'string') len = encoder.encodeInto(v, memory.subarray(at, at + v.length * 3)).written;
+                else {
+                    memory.set(v, at);
+                    len = v.length;
+                }
+                spans.push(len ? at : 0, len);
+                at += len;
+            }
+            return fn(...spans);
+        } finally {
+            if (cap) this.x.blood_free(base, Math.max(cap, 1));
+        }
+    }
+
+    /** Call `fn(outPtr, outCap)`, growing the output buffer until the result fits. Bytes or null. */
+    withOut(fn) {
+        for (;;) {
+            const n = Number(fn(this.outPtr, this.outCap));
+            if (n === NONE) return null;
+            if (n < 0) throw new Error(n === BAD_HANDLE ? 'nosk core: lost the vault' : 'nosk core: bad input');
+            if (n <= this.outCap) return new Uint8Array(this.x.memory.buffer, this.outPtr, n).slice();
+            this.x.blood_free(this.outPtr, this.outCap);
+            this.outCap = Math.max(n, this.outCap * 2);
+            this.outPtr = this.alloc(this.outCap);
+        }
+    }
+
+    /** A call with string arguments that returns a string (or null for "none"). */
+    text(name, before, strings, after = []) {
+        const bytes = this.withArgs(strings, (...spans) =>
+            this.withOut((p, c) => this.x[name](...before, ...spans, ...after, p, c)),
+        );
+        return bytes && decoder.decode(bytes);
+    }
+
+    /** A call with string arguments that returns fields. */
+    fields(name, before, strings, after = []) {
+        const bytes = this.withArgs(strings, (...spans) =>
+            this.withOut((p, c) => this.x[name](...before, ...spans, ...after, p, c)),
+        );
+        return bytes ? readFields(bytes) : [];
+    }
+
+    /** A call with string arguments that returns a number. */
+    number(name, before, strings) {
+        const n = Number(this.withArgs(strings, (...spans) => this.x[name](...before, ...spans)));
+        if (n === BAD_HANDLE) throw new Error('nosk core: lost the vault');
+        if (n === BAD_UTF8) throw new Error('nosk core: bad input');
+        return n;
+    }
+}
+
+/** Fields (u32 length, then UTF-8 bytes) as strings. */
+export function readFields(bytes) {
+    const out = [];
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let at = 0;
+    while (at < bytes.length) {
+        const n = view.getUint32(at, true);
+        at += 4;
+        out.push(decoder.decode(bytes.subarray(at, at + n)));
+        at += n;
+    }
+    return out;
+}
+
+/** Strings as fields, for calls that take a list. */
+export function writeFields(strings) {
+    const parts = strings.map((s) => encoder.encode(String(s)));
+    const bytes = new Uint8Array(parts.reduce((n, p) => n + 4 + p.length, 0));
+    const view = new DataView(bytes.buffer);
+    let at = 0;
+    for (const p of parts) {
+        view.setUint32(at, p.length, true);
+        bytes.set(p, at + 4);
+        at += 4 + p.length;
+    }
+    return bytes;
+}
+
+const { instance } = await instantiate();
+export const core = new Core(instance.exports);
+
+const dateArgs = (date) => [
+    date.getFullYear(),
+    date.getMonth() + 1,
+    date.getDate(),
+    date.getDay(),
+    date.getHours(),
+    date.getMinutes(),
+];
+
+const KIND = { note: '0', config: '2' };
+const handles = new FinalizationRegistry((handle) => core.x.nosk_vault_free(handle));
+
+/** The core's copy of the vault: files in, links, search, tags and backlinks out. */
+export class CoreVault {
+    constructor() {
+        this.handle = core.x.nosk_vault_new();
+        if (!this.handle) throw new Error('nosk core: out of memory');
+        handles.register(this, this.handle);
+    }
+
+    /** Replace every file: [{ path, kind, text }]. */
+    load(files) {
+        const fields = [];
+        for (const f of files) fields.push(f.path, KIND[f.kind] ?? '1', f.text ?? '');
+        return core.number('nosk_vault_load', [this.handle], [writeFields(fields)]);
+    }
+
+    /** Replace every file with bare paths (enough for link resolution). */
+    loadPaths(paths) {
+        const fields = [];
+        for (const path of paths) fields.push(path, '1', '');
+        return core.number('nosk_vault_load', [this.handle], [writeFields(fields)]);
+    }
+
+    /** `mode`: 0 wikilink, 1 markdown href, 2 strict wikilink, 3 strict markdown link. */
+    resolve(mode, target, fromPath) {
+        return core.text('nosk_resolve', [this.handle, mode], [String(target ?? ''), String(fromPath ?? '')]);
+    }
+
+    files(query, limit) {
+        return core.fields('nosk_files', [this.handle], [query], [limit]);
+    }
+
+    fullText(query, limit) {
+        const f = core.fields('nosk_full_text', [this.handle], [query], [limit]);
+        const out = [];
+        for (let i = 0; i < f.length; i += 3) out.push({ path: f[i], name: f[i + 1], snippet: f[i + 2] });
+        return out;
+    }
+
+    tags() {
+        const f = core.fields('nosk_tags', [this.handle], []);
+        const out = [];
+        for (let i = 0; i < f.length; i += 2) out.push([f[i], Number(f[i + 1])]);
+        return out;
+    }
+
+    backlinks(path) {
+        const f = core.fields('nosk_backlinks', [this.handle], [path]);
+        const out = [];
+        for (let i = 0; i < f.length; i += 2) out.push({ path: f[i], name: f[i + 1] });
+        return out;
+    }
+
+    /** Add or replace one file: { path, kind, text }. Only that note is prepared again. */
+    set(path, kind, text = '') {
+        const n = Number(
+            core.withArgs([String(path), String(text ?? '')], (pp, pl, tp, tl) =>
+                core.x.nosk_vault_set(this.handle, pp, pl, Number(KIND[kind] ?? '1'), tp, tl),
+            ),
+        );
+        if (n === BAD_HANDLE) throw new Error('nosk core: lost the vault');
+        if (n === BAD_UTF8) throw new Error('nosk core: bad input');
+        return n;
+    }
+
+    /** Forget one file; true if it was there. */
+    remove(path) {
+        return core.number('nosk_vault_remove', [this.handle], [String(path)]) === 1;
+    }
+
+    /**
+     * The vault's graph, in one call: notes (and, if asked, attachments, tags and missing link
+     * targets) as nodes, resolved links as edges. With `focus` (a path), only the nodes within
+     * `depth` links of it. See `decodeGraph` for the shape.
+     */
+    graph({ missing = false, attachments = false, tags = false, orphans = true, focus = '', depth = 1 } = {}) {
+        const flags = (missing ? 1 : 0) | (attachments ? 2 : 0) | (tags ? 4 : 0) | (orphans ? 8 : 0);
+        const bytes = core.withArgs([String(focus || '')], (fp, fl) =>
+            core.withOut((p, c) => core.x.nosk_graph(this.handle, flags, fp, fl, depth, p, c)),
+        );
+        return decodeGraph(bytes);
+    }
+}
+
+const layouts = new FinalizationRegistry((handle) => core.x.nosk_layout_free(handle));
+const f64Bytes = (values) => new Uint8Array(Float64Array.from(values).buffer);
+const u32Bytes = (values) => new Uint8Array(Uint32Array.from(values).buffer);
+
+/**
+ * A force-directed layout held by the core (core/layout.blood): springs along edges, Barnes–Hut
+ * repulsion, a weak pull to the centre. `x`/`y` are starting positions (NaN: place it next to
+ * its neighbours) and `alpha` how hot it starts (1 from scratch, less to adjust a settled one).
+ * `tick(n)` runs up to n steps; `positions()` is a Float32Array of x, y pairs.
+ */
+export class CoreLayout {
+    constructor({ count, src, dst, x = [], y = [], alpha = 1 }) {
+        this.count = count;
+        this.handle = core.withArgs(
+            [u32Bytes(src), u32Bytes(dst), f64Bytes(x), f64Bytes(y)],
+            (sp, sl, dp, dl, xp, xl, yp, yl) => core.x.nosk_layout_new(count, sp, sl, dp, dl, xp, xl, yp, yl, alpha),
+        );
+        if (!this.handle) throw new Error('nosk core: out of memory');
+        layouts.register(this, this.handle, this);
+        this.settled = false;
+    }
+
+    /** Run up to `n` steps; true once the layout has settled. */
+    tick(n = 1) {
+        this.settled = Number(core.x.nosk_layout_tick(this.handle, n)) === 1;
+        return this.settled;
+    }
+
+    positions() {
+        const bytes = core.withOut((p, c) => core.x.nosk_layout_positions(this.handle, p, c));
+        return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    }
+
+    pin(i, x, y) {
+        core.x.nosk_layout_pin(this.handle, i, x, y);
+    }
+
+    unpin(i) {
+        core.x.nosk_layout_unpin(this.handle, i);
+    }
+
+    /** Warm up to at least `alpha`, cooling towards `target` (kept above 0 while dragging). */
+    heat(alpha, target = 0) {
+        core.x.nosk_layout_heat(this.handle, alpha, target);
+        this.settled = false;
+    }
+
+    free() {
+        if (!this.handle) return;
+        layouts.unregister(this);
+        core.x.nosk_layout_free(this.handle);
+        this.handle = 0;
+    }
+}
+
+/** Node kinds in a decoded graph. */
+export const NODE = { note: 0, attachment: 1, tag: 2, missing: 3 };
+const NO_INDEX = 0xffffffff;
+
+/**
+ * The bytes of `nosk_graph` (core/abi.blood) as typed arrays: `kinds` (Uint8Array, see `NODE`),
+ * `folder` and `tag` (Uint32Array group indices into `folders` / `tags`, 0xffffffff for none),
+ * `src` and `dst` (Uint32Array, one edge per index), `keys` (path, tag or link target per node)
+ * and `focus` (node index or -1).
+ */
+export function decodeGraph(bytes) {
+    if (!bytes || bytes.length < 20) {
+        const none = new Uint32Array(0);
+        return {
+            count: 0,
+            edgeCount: 0,
+            kinds: new Uint8Array(0),
+            folder: none,
+            tag: none,
+            src: none,
+            dst: none,
+            keys: [],
+            folders: [],
+            tags: [],
+            focus: -1,
+        };
+    }
+    // Typed views need 4-byte alignment.
+    if (bytes.byteOffset % 4) bytes = bytes.slice();
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const count = view.getUint32(0, true);
+    const edgeCount = view.getUint32(4, true);
+    const folderCount = view.getUint32(8, true);
+    const tagCount = view.getUint32(12, true);
+    const focus = view.getUint32(16, true);
+    let at = 20;
+    const kinds = bytes.subarray(at, at + count);
+    at += count + ((4 - (count % 4)) % 4);
+    const words = (n) => {
+        const out = new Uint32Array(bytes.buffer, bytes.byteOffset + at, n);
+        at += n * 4;
+        return out;
+    };
+    const folder = words(count);
+    const tag = words(count);
+    const src = words(edgeCount);
+    const dst = words(edgeCount);
+    const strings = (n) => {
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) {
+            const len = view.getUint32(at, true);
+            out[i] = decoder.decode(bytes.subarray(at + 4, at + 4 + len));
+            at += 4 + len;
+        }
+        return out;
+    };
+    const keys = strings(count);
+    const folders = strings(folderCount);
+    const tags = strings(tagCount);
+    return {
+        count,
+        edgeCount,
+        kinds,
+        folder,
+        tag,
+        src,
+        dst,
+        keys,
+        folders,
+        tags,
+        focus: focus === NO_INDEX ? -1 : focus,
+    };
+}
+
+export const merge3 = (base, ours, theirs) => {
+    const [conflicts, text] = core.fields('nosk_merge3', [], [base, ours, theirs]);
+    return { text, conflicts: Number(conflicts) };
+};
+
+export const matchLines = (a, b) => core.fields('nosk_match_lines', [], [writeFields(a), writeFields(b)]).map(Number);
+
+export const blobSha = (bytes) => core.text('nosk_blob_sha', [], [bytes]);
+
+export function outgoingLinks(text) {
+    const f = core.fields('nosk_outgoing', [], [String(text ?? '')]);
+    const out = [];
+    for (let i = 0; i < f.length; i += 2) out.push({ kind: f[i], target: f[i + 1] });
+    return out;
+}
+
+export const highlightMarkdown = (text) => core.text('nosk_highlight', [], [String(text)]);
+export const highlightInline = (text) => core.text('nosk_highlight_inline', [], [String(text)]);
+
+export const formatDate = (date, pattern) => core.text('nosk_format_date', dateArgs(date), [pattern]);
+export const matchesPattern = (pattern, name) => core.number('nosk_matches_pattern', [], [pattern, name]) === 1;
+export function detectDaily(paths, { folder = '', format = '', template = '' } = {}) {
+    const [f, fmt, t] = core.fields(
+        'nosk_daily_detect',
+        [],
+        [writeFields(paths), folder || '', format || '', template || ''],
+    );
+    return { folder: f, format: fmt, template: t || null };
+}
+export const dailyPath = (date, { folder = '', format }) =>
+    core.text('nosk_daily_path', dateArgs(date), [folder || '', format || 'YYYY-MM-DD']);
+export const applyTemplate = (text, { date, title, format = 'YYYY-MM-DD' }) =>
+    decoder.decode(
+        core.withArgs([String(text || ''), String(title ?? ''), format || 'YYYY-MM-DD'], (tp, tl, ip, il, fp, fl) =>
+            core.withOut((p, c) => core.x.nosk_apply_template(tp, tl, ...dateArgs(date), ip, il, fp, fl, p, c)),
+        ),
+    );

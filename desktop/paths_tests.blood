@@ -1,0 +1,50 @@
+namespace desk.paths
+
+test "kinds match the browser app" {
+    assert kind_of("Notes/Plan.md") == "note"
+    assert kind_of("a.MARKDOWN") == "note"
+    assert kind_of("data/table.csv") == "text"
+    assert kind_of("img/Cat.PNG") == "image"
+    assert kind_of("papers/attention.pdf") == "pdf"
+    assert kind_of(".obsidian/app.json") == "config"
+    assert kind_of("archive.zip") == "file"
+    assert kind_of("Makefile") == "file"
+    assert kind_of(".hidden") == "file"
+}
+
+test "hidden paths are skipped except the settings nosk reads" {
+    assert is_tracked("Notes/Plan.md")
+    assert is_tracked(".obsidian/daily-notes.json")
+    assert !is_tracked(".obsidian/workspace.json")
+    assert !is_tracked(".git/HEAD")
+    assert !is_tracked(".trash/Old.md")
+    assert !is_tracked("Notes/.Plan.md.swp")
+}
+
+test "only clean vault-relative paths get through" {
+    assert clean("Notes/Plan.md") is .Some(_)
+    assert clean("Ünïcode/Café ☕.md") is .Some(_)
+    assert clean("") is .None
+    assert clean("/etc/passwd") is .None
+    assert clean("../outside.md") is .None
+    assert clean("Notes/../../x") is .None
+    assert clean("Notes/./x.md") is .None
+    assert clean("Notes//x.md") is .None
+    assert clean("Notes/") is .None
+    assert clean("a\\b.md") is .None
+    assert clean("a\nb.md") is .None
+}
+
+test "names and conflict copies" {
+    assert base_of("a/b/c.md") == "c.md"
+    assert dir_of("a/b/c.md") == "a/b"
+    assert dir_of("c.md") == ""
+    assert ext_of("a/b.tar.GZ") == "gz"
+    assert ext_of("a.dir/file") == ""
+    assert conflict_path("Folder/Note.md", "2026-11-21 14.05") == "Folder/Note (conflict 2026-11-21 14.05).md"
+    assert conflict_path("Note", "2026-11-21 14.05") == "Note (conflict 2026-11-21 14.05)"
+    assert join("/home/me/vault", "a.md") == "/home/me/vault/a.md"
+    assert join("/home/me/vault/", "a.md") == "/home/me/vault/a.md"
+    assert mime_of("x/nosk.wasm") == "application/wasm"
+    assert mime_of("p.pdf") == "application/pdf"
+}
