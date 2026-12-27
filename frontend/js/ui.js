@@ -104,6 +104,7 @@ export function toast(message, { type = 'info', timeout = 3500, action } = {}) {
     }
     region.append(item);
     setTimeout(() => item.remove(), timeout);
+    return { dismiss: () => item.remove() };
 }
 
 /**

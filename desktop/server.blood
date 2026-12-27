@@ -150,7 +150,7 @@ priv struct ErrorOut {
     error: str,
 }
 
-pub layer App.Desk(state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+pub layer App.Desk(state: std.sync.Shared<std.sync.Mutex<State>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         // One catch-all per method; `answer` routes by path.
         b.add(.Get, "/", 0u32)?
@@ -162,6 +162,16 @@ pub layer App.Desk(state: std.sync.Shared<std.sync.Mutex<State>>): http.App need
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        // Web capture waits on another site: check the caller under the lock, fetch without it,
+        // so the rest of the app keeps answering meanwhile.
+        if req.method() is .Post && std.text.from_utf8_lossy(req.path()) == "/api/capture" {
+            let allowed = std.sync.Shared.with_mutex(state, { mut s => capture_allowed(mut s, req) })
+            if !allowed { return denied() }
+            let body: CaptureIn = std.json.decode_bytes(req.body_bytes()) catch {
+                std.json.Bad { .. } => return error(400u16, "That request wasn't valid JSON.")
+            }
+            return http.Response.json(200u16, fetch_page(body.url)).with_header("Cache-Control", "no-store")
+        }
         std.sync.Shared.with_mutex(state, { mut s => answer(mut s, req) })
     }
 }
@@ -290,6 +300,80 @@ priv fn vault_api(mut s: State, method: http.Method, path: str, q: str, req: htt
 priv struct HistoryOut {
     mode: str,
     versions: Vec<desk.history.Version>,
+}
+
+// ------------------------------------------------------------ web capture
+
+@derive(std.Json)
+priv struct CaptureIn {
+    url: str,
+}
+
+/// A fetched page for the core to turn into a note, or why it couldn't be fetched.
+@derive(std.Json, Eq, Show)
+pub struct CaptureOut {
+    pub url: str = "",
+    pub html: str = "",
+    pub error: str = "",
+}
+
+priv const CAPTURE_MAX: u64 = 8 * 1024 * 1024
+
+priv fn capture_allowed(mut s: State, req: http.Request) -> bool needs { std.sys.Clock } {
+    if !host_ok(s, req) || !authorized(s, req, true) { return false }
+    s.last_seen = std.sys.Clock.now()
+    true
+}
+
+/// Fetches a page to capture: http and https only, redirects followed, 20 s and 8 MiB at most.
+/// The client refuses private and loopback addresses, so a link can't point it back at this
+/// machine or the local network.
+pub fn fetch_page(url: str) -> CaptureOut needs { http.Client } {
+    let u = url.trim().clone()
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return CaptureOut { url: u, error: "Only http and https links can be captured." }
+    }
+    let req = try {
+        http.ClientRequest.get(u)
+            .with_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")?
+            .with_header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) nosk/0.1 (web capture)")?
+            .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+            .with_max_response_bytes(CAPTURE_MAX)
+    } catch {
+        // The headers are fixed text, so these can't happen; named so a new failure isn't hidden.
+        http.InvalidHeader.EmptyName => return CaptureOut { url: u, error: "That link can't be fetched." }
+        http.InvalidHeader.BadNameByte { .. } => return CaptureOut { url: u, error: "That link can't be fetched." }
+        http.InvalidHeader.BadValueByte { .. } => return CaptureOut { url: u, error: "That link can't be fetched." }
+        http.InvalidHeader.EmptyBearerToken => return CaptureOut { url: u, error: "That link can't be fetched." }
+    }
+    let resp = try { http.execute_with_redirects(req, http.RedirectConfig {})? } catch {
+        http.ClientError.Request { kind, .. } => return CaptureOut { url: u, error: request_problem(kind) }
+        http.ClientError.Response { status, .. } => return CaptureOut { url: u, error: "The site answered ${status}." }
+    }
+    let final_url = if resp.url.is_empty() { u.clone() } else { resp.url.clone() }
+    if resp.status >= 400 { return CaptureOut { url: final_url, error: "The site answered ${resp.status}." } }
+    let kind = std.text.lower(resp.headers.get("content-type") ?? "")
+    if kind.contains("pdf") {
+        return CaptureOut { url: final_url, error: "That link is a PDF: save it into your vault and nosk reads it as a paper." }
+    }
+    if !kind.is_empty() && !kind.contains("html") && !kind.contains("xml") && !kind.starts_with("text/") {
+        return CaptureOut { url: final_url, error: "That link isn't a web page (${kind})." }
+    }
+    CaptureOut { url: final_url, html: std.text.from_utf8_lossy(resp.body.view_of()) }
+}
+
+priv fn request_problem(kind: http.RequestError) -> str {
+    match kind {
+        .PrivateAddress { .. } => "That address is on this computer or your local network; nosk only captures public pages."
+        .Dns { host, .. } => "Couldn't find ${host}. Check the link, or whether you're online."
+        .Timeout { .. } => "The site took too long to answer."
+        .Tls { .. } => "The site's secure connection failed."
+        .Downgrade { .. } => "The site redirected from https to plain http; nosk won't follow that."
+        .TooManyRedirects { .. } => "The site redirected too many times."
+        .InvalidUrl { .. } => "That isn't a link nosk can fetch."
+        .Connect { .. } => "Couldn't connect to the site."
+        _ => "Couldn't fetch the page."
+    }
 }
 
 priv fn snapshots(s: State) -> desk.history.Snapshots {

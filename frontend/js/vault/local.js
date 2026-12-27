@@ -73,6 +73,11 @@ export class LocalApi {
         return this.call('GET', 'files');
     }
 
+    /** Fetch a web page to capture: { url, html, error }. */
+    capture(url) {
+        return this.call('POST', 'capture', { json: { url } });
+    }
+
     /** A file's earlier versions: { mode, versions: [{ id, date, author, message, path }] }. */
     history(path) {
         return this.call('GET', 'history', { query: { path } });
@@ -229,6 +234,13 @@ export class LocalSync extends Emitter {
 
     async pulledAt() {
         return this.lastPull || null;
+    }
+
+    /** Fetch a web page through the desktop app (a page can't fetch other sites itself). */
+    async fetchPage(url) {
+        const { html = '', error = '', url: final = url } = await this.api.capture(url);
+        if (error) throw new LocalError(400, error);
+        return { html, url: final };
     }
 
     /** Earlier versions, newest first: git commits, or nosk's snapshots in folder mode. */

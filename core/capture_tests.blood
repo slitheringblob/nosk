@@ -1,0 +1,115 @@
+namespace nosk.capture_tests
+
+priv const PAGE: str = """
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Why attention works | The Gradient Blog</title>
+<meta property="og:title" content="Why attention works">
+<meta property="og:site_name" content="The Gradient Blog">
+<meta name="author" content="Ada Lovelace">
+<meta property="article:published_time" content="2024-03-09T08:00:00Z">
+<meta name="description" content="A tour of &quot;attention&quot; in transformers.">
+<link rel="canonical" href="https://blog.example.com/posts/attention">
+<style>body { color: red }</style>
+<script>var x = "<p>not text</p>";</script>
+</head><body>
+<nav class="site-nav"><a href="/">Home</a> <a href="/about">About</a> <a href="/archive">Archive</a></nav>
+<div class="layout">
+<aside class="sidebar"><h3>Popular</h3><ul><li><a href="/a">A post</a></li><li><a href="/b">B post</a></li></ul></aside>
+<div class="post-body">
+<h1>Why attention works</h1>
+<p>Attention lets a model weigh every token against every other one, which is why it handles long-range structure so well, as <a href="../papers/vaswani.html">Vaswani et al.</a> showed.</p>
+<p>Each head computes <code>softmax(QK^T / sqrt(d))</code> and mixes values &amp; keys; the <em>scaling</em> keeps the logits in a <strong>sane</strong> range.</p>
+<h2>In code</h2>
+<pre><code class="language-python">def attend(q, k, v):
+    return softmax(q @ k.T) @ v
+</code></pre>
+<ul><li>Queries ask.</li><li>Keys answer.<ul><li>Values carry.</li></ul></li></ul>
+<blockquote><p>Attention is all you need.</p></blockquote>
+<figure><img src="/img/heads.png" alt="Attention heads"><figcaption>Heads, layer 3</figcaption></figure>
+<table><tr><th>Model</th><th>Params</th></tr><tr><td>Base</td><td>65M</td></tr></table>
+<p>Lines with a<br>break, and an image <img data-src="lazy.png" src="data:image/gif;base64,R0"> inline. Stars * and [brackets] stay text.</p>
+<div class="share-buttons"><a href="https://twitter.com/share">Tweet</a> <a href="#">Share</a></div>
+</div>
+</div>
+<section id="comments"><h3>12 comments</h3><p>Great post, thanks for writing this up, really clear!</p></section>
+<footer class="footer"><p>© 2024 The Gradient Blog, all rights reserved, every one of them.</p></footer>
+</body></html>
+"""
+
+test "a page's facts come from its meta tags" {
+    let p = nosk.capture.read_page(PAGE, "https://blog.example.com/posts/attention?utm=x")
+    assert p.title == "Why attention works"
+    assert p.site == "The Gradient Blog"
+    assert p.author == "Ada Lovelace"
+    assert p.published == "2024-03-09"
+    assert p.description == "A tour of \"attention\" in transformers."
+    assert p.url == "https://blog.example.com/posts/attention"
+}
+
+test "the article becomes markdown; navigation, sidebars, comments and scripts don't" {
+    let md = nosk.capture.read_page(PAGE, "https://blog.example.com/posts/attention").markdown
+    assert md.starts_with("Attention lets a model")
+    assert md.contains("[Vaswani et al.](https://blog.example.com/papers/vaswani.html)")
+    assert md.contains("`softmax(QK^T / sqrt(d))`")
+    assert md.contains("values & keys; the *scaling* keeps the logits in a **sane** range")
+    assert md.contains("## In code")
+    assert md.contains("```python\ndef attend(q, k, v):\n    return softmax(q @ k.T) @ v\n```")
+    assert md.contains("- Queries ask.\n- Keys answer.\n  - Values carry.")
+    assert md.contains("> Attention is all you need.")
+    assert md.contains("![Attention heads](https://blog.example.com/img/heads.png)")
+    assert md.contains("*Heads, layer 3*")
+    assert md.contains("| Model | Params |\n| --- | --- |\n| Base | 65M |")
+    assert md.contains("Lines with a  \nbreak")
+    assert md.contains("![](https://blog.example.com/posts/lazy.png)")
+    assert md.contains("Stars \\* and \\[brackets\\] stay text.")
+    assert !md.contains("Popular")
+    assert !md.contains("Home")
+    assert !md.contains("Tweet")
+    assert !md.contains("comments")
+    assert !md.contains("not text")
+    assert !md.contains("color: red")
+    assert !md.contains("rights reserved")
+    // The title heading isn't repeated in the body.
+    assert !md.contains("# Why attention works")
+}
+
+test "relative links resolve like a browser" {
+    let base = "https://ex.com/a/b/page.html?q=1#top"
+    assert nosk.capture.resolve(base, "c.html") == "https://ex.com/a/b/c.html"
+    assert nosk.capture.resolve(base, "../c.html") == "https://ex.com/a/c.html"
+    assert nosk.capture.resolve(base, "/x/./y/../z") == "https://ex.com/x/z"
+    assert nosk.capture.resolve(base, "//cdn.ex.com/i.png") == "https://cdn.ex.com/i.png"
+    assert nosk.capture.resolve(base, "#sec") == "https://ex.com/a/b/page.html?q=1#sec"
+    assert nosk.capture.resolve(base, "?p=2") == "https://ex.com/a/b/page.html?p=2"
+    assert nosk.capture.resolve(base, "mailto:a@b.c") == "mailto:a@b.c"
+    assert nosk.capture.resolve("https://ex.com", "x") == "https://ex.com/x"
+}
+
+test "the note has properties and a safe file name" {
+    let p = nosk.capture.read_page(PAGE, "https://blog.example.com/posts/attention")
+    let text = nosk.capture.note(p, "2026-12-27")
+    assert text.starts_with("---\ntitle: \"Why attention works\"\nsource: \"https://blog.example.com/posts/attention\"\nauthor: \"Ada Lovelace\"\n")
+    assert text.contains("published: 2024-03-09\ncreated: 2026-12-27\n")
+    assert text.contains("tags:\n  - clippings\n---\n\nAttention lets")
+    assert nosk.capture.file_name("A/B: what? \"yes\" | no #1") == "A B what yes no 1"
+    assert nosk.capture.file_name("...") == "Untitled clipping"
+}
+
+test "a site suffix without og:site_name, edit links and language lists are dropped" {
+    let src = "<html><head><title>Attention - Wikipedia</title></head><body><div id=\"content\"><h1>Attention</h1><div class=\"shortdescription noprint\">Technique</div><ul class=\"interlanguage-link\"><li><a href=\"/fr\">Fran\u{e7}ais</a></li></ul><p>Attention weighs tokens against each other, which helps with long range structure, a lot.</p><h2>History<span class=\"mw-editsection\">[<a href=\"/edit\">edit</a>]</span></h2><p>It began in the nineties with models of human vision and selective focus, roughly.</p><pre class=\"lang-python\">x = 1</pre></div></body></html>"
+    let p = nosk.capture.read_page(src, "https://en.wikipedia.org/wiki/Attention")
+    assert p.title == "Attention"
+    assert p.markdown.starts_with("Attention weighs tokens")
+    assert p.markdown.contains("## History\n")
+    assert !p.markdown.contains("edit")
+    assert !p.markdown.contains("Technique")
+    assert p.markdown.contains("```python\nx = 1\n```")
+}
+
+test "messy HTML: unclosed paragraphs and list items, stray closing tags, no article" {
+    let src = "<body><div><p>First paragraph has enough words in it to count as prose, honestly.<p>Second one, also long enough to be a real paragraph of text.</div></span><ul><li>one<li>two</ul></body>"
+    let md = nosk.capture.read_page(src, "https://ex.com/").markdown
+    assert md.contains("First paragraph has enough words in it to count as prose, honestly.\n\nSecond one")
+}

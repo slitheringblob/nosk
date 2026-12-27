@@ -5,6 +5,7 @@ import { SidebarLayout } from '../sidebar-layout.js';
 import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
+import { capturePage } from './core.js';
 import { applyTemplate, dailyPath, detectDaily, formatDate } from './daily.js';
 import { bindChartTooltips, showCsv } from './data-view.js';
 import { showDesktopModeHint } from './desktop-mode.js';
@@ -860,6 +861,9 @@ class VaultApp {
             } else if (event.altKey && (key === 't' || event.code === 'KeyT')) {
                 event.preventDefault();
                 this.newFromTemplate();
+            } else if (event.altKey && (key === 'w' || event.code === 'KeyW')) {
+                event.preventDefault();
+                this.captureWeb();
             } else if (event.altKey && (key === 'h' || event.code === 'KeyH')) {
                 event.preventDefault();
                 const open = this.current?.path;
@@ -1303,6 +1307,56 @@ class VaultApp {
         return [
             { icon: '⌘', label: 'papers', kind: 'command', hint: 'Alt+P', run: () => (location.hash = '#/papers') },
         ];
+    }
+
+    captureCommands(query) {
+        const q = String(query || '')
+            .trim()
+            .toLowerCase();
+        if (q.length < 2 || !['capture', 'clip', 'web', 'save page'].some((w) => w.startsWith(q))) return [];
+        return [
+            { icon: '⌘', label: 'capture a web page', kind: 'command', hint: 'Alt+W', run: () => this.captureWeb() },
+        ];
+    }
+
+    /**
+     * Save a web page's article as a note in Clippings/. The desktop app fetches it (sites don't
+     * let a web page fetch them); the core turns the HTML into markdown with its properties.
+     */
+    async captureWeb(link = null) {
+        if (!this.sync?.fetchPage) {
+            toast('Capturing web pages needs the desktop app: websites don’t let a page in your browser fetch them.', {
+                type: 'info',
+                timeout: 6000,
+            });
+            return;
+        }
+        const url = (
+            link ??
+            (await promptDialog('Capture a web page', {
+                label: 'Link',
+                placeholder: 'https://…',
+                confirmLabel: 'Capture',
+            }))
+        )?.trim();
+        if (!url) return;
+        const busy = toast(`Capturing ${url}…`, { type: 'info', timeout: 20000 });
+        let page;
+        try {
+            page = await this.sync.fetchPage(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`);
+        } catch (error) {
+            busy?.dismiss?.();
+            toast(error.message, { type: 'error', timeout: 6000 });
+            return;
+        }
+        busy?.dismiss?.();
+        const { fileName, text, words } = capturePage(page.html, page.url, formatDate(new Date(), 'YYYY-MM-DD'));
+        const path = this.freePath(`Clippings/${fileName}.md`);
+        await this.sync.saveLocal(path, text);
+        this.search.invalidate();
+        toast(`Saved ${displayName(path)} (${words} words).`, { type: 'success' });
+        this.readNext = path;
+        location.hash = noteHref(path);
     }
 
     historyCommands(query) {
@@ -2782,6 +2836,7 @@ class VaultApp {
                     ...this.paperCommands(query),
                     ...this.templateCommands(query),
                     ...this.historyCommands(query),
+                    ...this.captureCommands(query),
                     ...files.map((file) => ({
                         icon: file.kind === 'note' ? '·' : '◇',
                         label: displayName(file.path),

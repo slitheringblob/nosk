@@ -120,6 +120,11 @@ cd frontend && npm run vendor                                             # refr
   path, text by GraphQL `object(expression: "sha:path")`. Desktop git mode: `git log --follow`;
   folder mode: `Snapshots` taken before each `PUT /api/file`, stored under the data folder
   (`~/.local/share/nosk/history/<vault hash>/`), never in the vault. Restore is a normal save.
+- **Web capture** (core `capture.blood`; desktop `fetch_page`): the desktop server fetches the
+  page (`POST /api/capture`, outside the state lock; the client refuses private/loopback
+  addresses), the core turns HTML into a note (`capturePage`: tolerant tokenizer, main content
+  by paragraph score, class/id junk words, absolute URLs). The browser build can't fetch other
+  sites (CORS), so the command is desktop-only (`sync.fetchPage`).
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

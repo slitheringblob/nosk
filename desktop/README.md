@@ -108,6 +108,13 @@ text is copied to `~/.local/share/nosk/history/<vault hash>/<path>.versions/<uni
 most once every 10 minutes per file, keeping the newest 100. Snapshots move with a renamed file
 and are never written inside the vault.
 
+## Web capture
+
+`POST /api/capture {url}` fetches a page for `Alt+W` and returns `{url, html, error}`; the core
+turns the HTML into a note. Only http(s), 20 s and 8 MiB at most, redirects followed (never
+https to http). The client refuses private and loopback addresses, so a link can't reach this
+machine or the local network. The fetch runs outside the server's lock.
+
 ## Development
 
 ```bash

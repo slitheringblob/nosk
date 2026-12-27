@@ -500,6 +500,16 @@ export function templateStarters() {
     return out;
 }
 
+/** A web page as a note: { title, fileName, text, words }. */
+export function capturePage(html, url, today) {
+    const [title = '', fileName = '', text = '', words = '0'] = core.fields(
+        'nosk_capture',
+        [],
+        [writeFields([html, url, today])],
+    );
+    return { title, fileName, text, words: Number(words) };
+}
+
 /** What changed from `before` to `after`: [{ op: ' ' | '-' | '+' | '~', text, skipped }]. */
 export function lineDiff(before, after, { context = 3 } = {}) {
     const f = core.fields('nosk_line_diff', [], [writeFields([before, after])], [context]);

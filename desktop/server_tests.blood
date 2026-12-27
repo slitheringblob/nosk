@@ -8,3 +8,16 @@ test "query values decode like the browser encodes them" {
     assert desk.server.query_value("since=12", "path") == .None
     assert desk.server.query_value("path=", "path") == .Some("")
 }
+
+test "capture fetches a page, and says why when it can't" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/post", 200u16, "<html><title>Hi</title></html>")
+        http.ClientStubCtrl.on_get("/gone", 404u16, "nope")
+        let ok = desk.server.fetch_page("https://example.com/post")
+        assert ok.error == ""
+        assert ok.html.contains("<title>Hi</title>")
+        assert desk.server.fetch_page("https://example.com/gone").error == "The site answered 404."
+        assert desk.server.fetch_page("ftp://example.com/x").error == "Only http and https links can be captured."
+        assert desk.server.fetch_page("file:///etc/passwd").error == "Only http and https links can be captured."
+    }
+}

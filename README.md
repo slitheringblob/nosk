@@ -55,6 +55,9 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   shows what changed since each one, and restores any of them as a new edit. In git mode and on
   GitHub the versions are commits; in a local folder nosk keeps its own copy each time you save
   over a note (at most every 10 minutes, the newest 100), outside the vault.
+- **Capture the web (desktop).** `Alt+W` saves an article from a link as a markdown note in
+  `Clippings/`, with its title, author, date, site and source as properties and the page's
+  menus, sidebars and comments left out. Images stay links to the site.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,

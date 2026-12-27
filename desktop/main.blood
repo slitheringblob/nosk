@@ -268,7 +268,9 @@ priv fn run() -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError,
     let batch: Vec<watch.Event> = []
     let lost: Vec<watch.Overflow> = []
     let options = http.ServeOptions { tick_ms: .Some(250u64), config: http.Config { max_body: 512u64 * 1024u64 * 1024u64 } }
-    provide { desk.server.App.Desk(for_app) } {
+    // Web capture fetches pages with a one-request-at-a-time client; plain http is allowed (the
+    // redirect rules still refuse https -> http), private addresses are not.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default().with_allow_http(true)), desk.server.App.Desk(for_app) } {
         http.serve_on(listener, options, { _ =>
             std.sync.Shared.with_mutex(shared, { mut s =>
                 if s.watch_root.len() > 0 && !attached.contains(s.watch_root) {

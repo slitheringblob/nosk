@@ -619,6 +619,25 @@ pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- web capture
+
+/// A web page as a note. Fields in: [html, url, today]. Fields out: [title, file name, note
+/// text, word count].
+@export("nosk_capture")
+pub fn c_capture(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 3 { return BAD_UTF8 }
+    let page = nosk.capture.read_page(a[0], a[1])
+    let f = Fields.new()
+    f.str(page.title)
+    f.str(nosk.capture.file_name(page.title))
+    f.str(nosk.capture.note(page, a[2]))
+    let words: u64 = 0
+    for w in page.markdown.split(" ") { if !w.trim().is_empty() { words += 1 } }
+    f.u64(words)
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- history
 
 /// What changed between two versions. Fields in: [old, new]. Fields out: per line, [op
