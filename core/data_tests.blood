@@ -1,0 +1,82 @@
+namespace nosk.data_tests
+
+priv fn table(text: str) -> nosk.data.Table {
+    match nosk.data.parse(text, ',', 0) {
+        .Ok(t) => t
+        .Err(_) => nosk.data.Table {}
+    }
+}
+
+priv const RESULTS: str = "epoch,train_loss,val_loss,model\n1,0.9,1.1,base\n2,0.6,0.8,base\n3,0.4,0.7,base\n4,0.3,0.72,base\n"
+
+test "CSV parses with quotes, a BOM, ragged rows and blank lines; number columns are found" {
+    let t = table("\u{FEFF}name,score,note\n\"Lee, A\",12,\"said \"\"hi\"\"\"\n\nKim,7\nRo,1%,x,extra\n")
+    assert t.headers == ["name", "score", "note", "column 4"]
+    assert t.rows.len() == 3
+    assert t.rows[0] == ["Lee, A", "12", "said \"hi\"", ""]
+    assert t.rows[1] == ["Kim", "7", "", ""]
+    assert t.numeric == [false, true, false, false]
+}
+
+test "the delimiter is sniffed" {
+    assert nosk.data.sniff("a;b;c\n1;2;3", "x.csv") == ';'
+    assert nosk.data.sniff("a\tb", "x.csv") == '\t'
+    assert nosk.data.sniff("a,b", "x.tsv") == '\t'
+    assert nosk.data.sniff("a,b", "x.csv") == ','
+}
+
+test "numbers: thousands separators, percents, signs; not words or dates" {
+    assert nosk.data.number("1,234.5") == .Some(1234.5)
+    assert nosk.data.number("-3") == .Some(-3.0)
+    assert nosk.data.number("12%") == .Some(12.0)
+    assert nosk.data.number("abc") == .None
+    assert nosk.data.number("2026-12-27") == .None
+    assert nosk.data.number("") == .None
+}
+
+test "column stats" {
+    let t = table(RESULTS)
+    let s = nosk.data.stats(t, 2)
+    assert s.count == 4
+    assert s.min == 0.7 && s.max == 1.1
+}
+
+test "chart blocks: keys, a [[file]] link, and inline data" {
+    let s = nosk.data.spec_of("type: line\nfile: [[data/results.csv]]\nx: epoch\ny: train_loss, val_loss\ntitle: Loss\n")
+    assert s.kind == "line" && s.file == "data/results.csv" && s.x == "epoch"
+    assert s.y == ["train_loss", "val_loss"] && s.title == "Loss"
+    let inline = nosk.data.spec_of("type: bar\n\nfruit,count\napple,3\npear,5\n")
+    assert inline.file == "" && inline.data == "fruit,count\napple,3\npear,5\n"
+}
+
+test "a line chart: one path per series, direct labels, hover tips, escaped text" {
+    let t = table(RESULTS)
+    let (svg, err) = nosk.data.chart(t, nosk.data.spec_of("x: epoch\ny: train_loss, val_loss\ntitle: Loss <&>"), 640.0, 320.0)
+    assert err == ""
+    assert svg.starts_with("<svg class=\"chart chart--line\"")
+    assert svg.contains("chart__line chart__s1") && svg.contains("chart__line chart__s2")
+    assert svg.contains("class=\"chart__label\"")
+    assert svg.contains("data-tip=\"epoch 3 · val_loss: 0.7\"")
+    assert svg.contains("Loss &lt;&amp;&gt;")
+    assert !svg.contains("chart__s3")
+}
+
+test "defaults: bars for a text x, every number column; errors name the problem" {
+    let t = table("fruit,count,price\napple,3,1.5\npear,5,2\n")
+    let (svg, err) = nosk.data.chart(t, nosk.data.Spec {}, 640.0, 320.0)
+    assert err == ""
+    assert svg.contains("chart--bar") && svg.contains("chart__bar chart__s2")
+    assert svg.contains("data-tip=\"pear · count: 5\"")
+    let (_, e1) = nosk.data.chart(t, nosk.data.spec_of("y: weight"), 640.0, 320.0)
+    assert e1 == "no column named \"weight\""
+    let (_, e2) = nosk.data.chart(t, nosk.data.spec_of("type: scatter"), 640.0, 320.0)
+    assert e2 == "a scatter chart needs a number column for x"
+    let (_, e3) = nosk.data.chart(t, nosk.data.spec_of("type: pie"), 640.0, 320.0)
+    assert e3 == "type is line, bar or scatter, not \"pie\""
+}
+
+test "axes are round numbers" {
+    let t = table("x,y\n0,3\n1,97\n")
+    let (svg, _) = nosk.data.chart(t, nosk.data.spec_of("type: bar"), 640.0, 320.0)
+    assert svg.contains(">100</text>") && svg.contains(">0</text>") && svg.contains(">20</text>")
+}

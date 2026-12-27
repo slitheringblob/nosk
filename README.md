@@ -47,6 +47,10 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   list built from your notes' properties: `TABLE year, status FROM #paper WHERE status != "read"
   SORT year DESC`. It's Dataview's language, so the queries already in an Obsidian vault work.
   Results update as notes change, and ticking a task in the results ticks it in its note.
+- **Analyse data.** A CSV or TSV opens as a table you can sort and filter, with a chart of any
+  columns. A ` ```chart ` block draws a line, bar or scatter chart in a note, from a vault CSV
+  or from data written in the block; `![[results.csv]]` shows a table. Charts redraw when the
+  CSV changes, so a training run's log updates its note as it writes.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,
@@ -147,6 +151,23 @@ TASK FROM "Projects" WHERE !completed           open tasks, tickable
   `length`, `lower`, `upper`, `default`, `number`, `round`, `join`, `startswith`, `endswith`,
   `choice`, `date(today)`, `nonnull`.
 - Not supported yet: `GROUP BY`, `FLATTEN`, `CALENDAR`, DataviewJS and inline `= ...` queries.
+
+## Charts
+
+````
+```chart
+file: "[[runs/results.csv]]"
+type: line                  line, bar or scatter (default: line for a number x, else bar)
+x: epoch                    a column name or number (default: the first column)
+y: train_loss, val_loss     default: every number column
+title: Loss by epoch
+```
+````
+
+Leave out `file:` and write the CSV inside the block after a blank line. In the CSV viewer,
+**copy as chart block** writes the block for the chart on screen. Lines and bars show up to 8
+series, scatter up to 3; hover a point or bar for its value, and open **data** under a chart for
+the numbers. Numbers like `1,234`, `12%` and `1e-3` are read as numbers.
 
 ## Citations
 

@@ -500,6 +500,30 @@ export function templateStarters() {
     return out;
 }
 
+/**
+ * A CSV/TSV file as a table: { error, headers, numeric: [bool], rows: [[cell]] }. At most
+ * `maxRows` rows (0: all).
+ */
+export function csvTable(text, { path = '', maxRows = 0 } = {}) {
+    const f = core.fields('nosk_csv_table', [], [writeFields([text, path])], [maxRows]);
+    const error = f[0] ?? 'nosk core: no answer';
+    const width = Number(f[1] ?? 0);
+    const headers = f.slice(2, 2 + width);
+    const numeric = f.slice(2 + width, 2 + 2 * width).map((flag) => flag === '1');
+    const rows = [];
+    for (let i = 2 + 2 * width; i + width <= f.length && width > 0; i += width) rows.push(f.slice(i, i + width));
+    return { error, headers, numeric, rows };
+}
+
+/** The file a ```chart block draws from, or '' for inline data. */
+export const chartFile = (block) => core.fields('nosk_chart_file', [], [block])[0] ?? '';
+
+/** A ```chart block as SVG: { svg, error }. `csv` is the file's text ('' for inline data). */
+export function chartSvg(block, { csv = '', path = '', width = 640, height = 320 } = {}) {
+    const [svg = '', error = ''] = core.fields('nosk_chart', [], [writeFields([block, csv, path])], [width, height]);
+    return { svg, error };
+}
+
 export const applyTemplate = (text, { date, title, format = 'YYYY-MM-DD' }) =>
     decoder.decode(
         core.withArgs([String(text || ''), String(title ?? ''), format || 'YYYY-MM-DD'], (tp, tl, ip, il, fp, fl) =>

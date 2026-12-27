@@ -7,6 +7,7 @@ import { escapeHTML } from '../utils.js';
 import { isExcalidrawFile, isExcalidrawPath, renderExcalidrawSvg } from './excalidraw.js';
 import { displayName, parseLinkTarget } from './links.js';
 import { hydratePdfEmbed } from './pdf-embed.js';
+import { chartPlaceholder, hydrateData } from './data-view.js';
 import { kindOf } from './sync.js';
 /** Hash route of a vault file, optionally scrolled to a heading or block. */
 export function noteHref(path, fragment) {
@@ -228,6 +229,10 @@ function wikilinkHTML({ embed, raw }) {
     if (embed && kind === 'note') {
         return `<div class="note-embed" data-embed="${path}" data-fragment="${escapeHTML(fragment || '')}"></div>`;
     }
+    // ![[data.csv]] shows the first rows as a table.
+    if (embed && /\.(csv|tsv)$/i.test(resolved)) {
+        return `<div class="csv-embed" data-csv="${path}"></div>`;
+    }
     // ![[paper.pdf#page=3]] shows that page; a whole PDF stays a link.
     if (embed && kind === 'pdf' && /(?:^|&)page=\d/.test(fragment || '')) {
         const { width } = parseImageAlias(alias);
@@ -377,6 +382,7 @@ const renderer = {
             .split(/\s+/)[0]
             .toLowerCase();
         if ((lang === 'dataview' || lang === 'query') && queries) return queryHTML(code);
+        if (lang === 'chart') return chartPlaceholder(code);
         return false;
     },
     link(href, title, text) {
@@ -674,6 +680,9 @@ export async function hydrate(root, { path, links, sync, depth = 0, excalidrawRu
     root.querySelectorAll('.excalidraw-embed[data-excalidraw]').forEach((box) => {
         hydrateExcalidrawBox(box, box.dataset.excalidraw);
     });
+
+    // ```chart blocks and ![[data.csv]] embeds: the core parses the CSV and draws the SVG.
+    jobs.push(hydrateData(root, { path, links, sync, noteHref }));
 
     // ![[paper.pdf#page=3]]: drawn when it scrolls into view, so the note doesn't wait for it.
     root.querySelectorAll('.pdf-embed[data-pdf]').forEach((box) => hydratePdfEmbed(box, { sync, noteHref }));

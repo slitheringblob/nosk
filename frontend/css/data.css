@@ -1,0 +1,289 @@
+/* Data: the CSV viewer, ```chart blocks, ![[data.csv]] embeds.
+   Series colours are validated (scripts/validate_palette.js from the dataviz method) against
+   nosk's surfaces: dark #06070b / #000, light #f4f5f8. Slots go in this fixed order; a chart
+   never cycles them (bars and lines stop at 8 series, scatter at 3). Light slots 2-5 sit
+   below 3:1 on the surface, so every chart ships direct labels and a data table. */
+
+:root {
+    --chart-s1: #338ced;
+    --chart-s2: #e76624;
+    --chart-s3: #00a888;
+    --chart-s4: #d28e05;
+    --chart-s5: #e24d8b;
+    --chart-s6: #0aac23;
+    --chart-s7: #9887ef;
+    --chart-s8: #eb6263;
+    --chart-surface: var(--bg);
+}
+
+:root[data-theme='light'] {
+    --chart-s1: #257de0;
+    --chart-s2: #f47230;
+    --chart-s3: #00b894;
+    --chart-s4: #f2a600;
+    --chart-s5: #ee7fac;
+    --chart-s6: #008a17;
+    --chart-s7: #6a4ce2;
+    --chart-s8: #ec4647;
+}
+
+/* ---- the chart ---- */
+
+.chart-block {
+    margin: 16px 0;
+}
+.chart {
+    display: block;
+    width: 100%;
+    max-width: 760px;
+    height: auto;
+    overflow: visible;
+    font-family: var(--mono);
+}
+.chart text {
+    fill: var(--txt-2);
+    font-size: 11px;
+}
+.chart .chart__title {
+    fill: var(--txt);
+    font-size: 13px;
+    font-weight: 600;
+}
+.chart .chart__legend,
+.chart .chart__label {
+    fill: var(--txt);
+}
+.chart .chart__tick--y {
+    text-anchor: end;
+}
+.chart .chart__tick--x,
+.chart .chart__axis-label {
+    text-anchor: middle;
+}
+.chart .chart__axis-label {
+    fill: var(--txt-3);
+}
+.chart__grid {
+    stroke: var(--bdr);
+    stroke-width: 1;
+}
+.chart__zero {
+    stroke: var(--bdr-hi);
+}
+
+.chart__line {
+    fill: none;
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+.chart__dot {
+    stroke: var(--chart-surface);
+    stroke-width: 2;
+}
+.chart__bar {
+    stroke: none;
+}
+.chart__hit {
+    fill: transparent;
+    stroke: none;
+    cursor: crosshair;
+}
+.chart__hit.is-hover {
+    fill: var(--txt);
+    fill-opacity: 0.08;
+}
+.chart__bar.is-hover {
+    opacity: 0.8;
+}
+
+.chart__s1 {
+    --c: var(--chart-s1);
+}
+.chart__s2 {
+    --c: var(--chart-s2);
+}
+.chart__s3 {
+    --c: var(--chart-s3);
+}
+.chart__s4 {
+    --c: var(--chart-s4);
+}
+.chart__s5 {
+    --c: var(--chart-s5);
+}
+.chart__s6 {
+    --c: var(--chart-s6);
+}
+.chart__s7 {
+    --c: var(--chart-s7);
+}
+.chart__s8 {
+    --c: var(--chart-s8);
+}
+.chart__line {
+    stroke: var(--c);
+}
+.chart__dot,
+.chart__bar,
+.chart__swatch {
+    fill: var(--c);
+}
+
+.chart__error {
+    border: 1px dashed var(--bdr-hi);
+    color: var(--txt-2);
+    font-size: 12.5px;
+    padding: 8px 12px;
+}
+
+.chart-tip {
+    position: fixed;
+    z-index: 200;
+    pointer-events: none;
+    background: var(--panel, var(--bg-elev));
+    color: var(--txt);
+    border: 1px solid var(--bdr-hi);
+    box-shadow: var(--shadow-pop);
+    font: 12px/1.4 var(--mono);
+    padding: 5px 8px;
+    white-space: nowrap;
+}
+
+.chart__data {
+    margin-top: 6px;
+    font-size: 12px;
+}
+.chart__data summary {
+    color: var(--txt-3);
+    cursor: pointer;
+}
+.chart__data .wikilink {
+    display: inline-block;
+    margin-top: 6px;
+}
+
+/* ---- tables ---- */
+
+.data__scroll {
+    overflow: auto;
+    max-width: 100%;
+}
+.data__table {
+    border-collapse: collapse;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+}
+.data__table th,
+.data__table td {
+    border: 1px solid var(--bdr);
+    padding: 4px 10px;
+    text-align: left;
+    white-space: nowrap;
+    max-width: 32ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.data__table .is-number {
+    text-align: right;
+}
+.data__table th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-elev);
+    font-weight: 600;
+    color: var(--txt);
+}
+.data__table--mini {
+    margin: 4px 0;
+}
+.csv-embed {
+    margin: 12px 0;
+}
+.csv-embed .wikilink {
+    font-size: 12px;
+}
+
+/* ---- the CSV viewer ---- */
+
+.data {
+    display: grid;
+    gap: 12px;
+}
+.data .data__scroll {
+    max-height: 70vh;
+    border: 1px solid var(--bdr);
+}
+.data .data__table th {
+    cursor: pointer;
+    user-select: none;
+}
+.data .data__table th:hover {
+    color: var(--amber);
+}
+.data__arrow {
+    color: var(--amber);
+}
+.data__bar {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+.data__filter {
+    flex: 1 1 240px;
+    max-width: 420px;
+    background: var(--bg-elev);
+    border: 1px solid var(--bdr-hi);
+    color: var(--txt);
+    font: inherit;
+    font-size: 13px;
+    padding: 6px 10px;
+}
+.data__count {
+    color: var(--txt-3);
+    font-size: 12px;
+}
+.data__chart {
+    border: 1px solid var(--bdr);
+    padding: 8px 12px;
+}
+.data__chart > summary {
+    cursor: pointer;
+    color: var(--txt-2);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+.data__controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: end;
+    margin: 10px 0;
+}
+.data__controls select {
+    background: var(--bg-elev);
+    border: 1px solid var(--bdr-hi);
+    color: var(--txt);
+    font: inherit;
+    font-size: 13px;
+    padding: 4px 6px;
+}
+.data__ys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    max-width: 480px;
+}
+
+@media (forced-colors: active) {
+    .chart__line {
+        stroke: CanvasText;
+    }
+    .chart__dot,
+    .chart__bar,
+    .chart__swatch {
+        fill: CanvasText;
+    }
+}

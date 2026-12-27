@@ -6,6 +6,7 @@ import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
 import { applyTemplate, dailyPath, detectDaily, formatDate } from './daily.js';
+import { bindChartTooltips, showCsv } from './data-view.js';
 import { showDesktopModeHint } from './desktop-mode.js';
 import { NoteEditor, toggleTaskLine } from './editor.js';
 import {
@@ -788,6 +789,8 @@ class VaultApp {
         // "⌘" is for Macs; everywhere else the hint says Ctrl.
         this.markShortcuts(document);
         this.bound = true;
+        // Hovering a chart's mark shows its value.
+        bindChartTooltips(document);
         // A task in a query's results is ticked in the note it's in.
         document.addEventListener('change', (event) => {
             const box = event.target;
@@ -920,8 +923,16 @@ class VaultApp {
         // An open PDF redraws its highlights when its sidecar note changed.
         this.pdf?.onVaultChanged(touched);
         // Re-render what's on screen if it changed, or if the first download just finished; a
-        // note with a query re-renders on any change (its results may have moved).
-        if (route.name !== 'note' || touched.has(route.path) || !this.current?.sha || this.showingQuery) {
+        // note with a query re-renders on any change (its results may have moved), one with a
+        // chart or CSV embed when a CSV changed.
+        const dataChanged = this.showingData && [...touched].some((p) => /\.(csv|tsv)$/i.test(p));
+        if (
+            route.name !== 'note' ||
+            touched.has(route.path) ||
+            !this.current?.sha ||
+            this.showingQuery ||
+            dataChanged
+        ) {
             // A note being read stays in reading view when it's drawn again.
             if (route.name === 'note' && this.current?.path === route.path && this.current.kind === 'note')
                 this.readNext = route.path;
@@ -1639,6 +1650,7 @@ class VaultApp {
             }
             // Citations and queries need the core's vault current.
             this.showingQuery = hasQuery(text);
+            this.showingData = /^\s*(```|~~~)\s*chart\b|!\[\[[^\]]+\.(csv|tsv)[|#\]]/im.test(text);
             if (text.includes('@') || this.showingQuery) {
                 await this.search.load();
                 if (seq !== this.renderSeq) return;
@@ -1749,6 +1761,10 @@ class VaultApp {
             const ext = path.split('.').pop().toLowerCase();
             const text = await this.sync.text(path).catch(() => null);
             if (seq !== this.renderSeq) return;
+            if (ext === 'csv' || ext === 'tsv') {
+                showCsv(article, { path, text });
+                return;
+            }
             if (KIND_LABELS[ext]) {
                 article.append(
                     el(

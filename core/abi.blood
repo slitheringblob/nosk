@@ -619,6 +619,58 @@ pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- data
+
+/// A CSV/TSV file as a table. Fields in: [text, path (for .tsv)]. Fields out: [error, column
+/// count, names..., "1" per number column else ""..., then the cells row by row]. At most
+/// `max_rows` rows (0: all).
+@export("nosk_csv_table")
+pub fn c_csv_table(blob: [u8], max_rows: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 2 { return BAD_UTF8 }
+    let f = Fields.new()
+    match nosk.data.parse(a[0], nosk.data.sniff(a[0], a[1]), max_rows.to_u64()) {
+        .Err(e) => { f.str(e); f.u64(0) }
+        .Ok(t) => {
+            f.str("")
+            f.u64(t.headers.len())
+            for h in t.headers { f.str(h) }
+            for n in t.numeric { f.str(if n { "1" } else { "" }) }
+            for row in t.rows { for cell in row { f.str(cell) } }
+        }
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The file a ```chart block draws from ("" for inline data): one field.
+@export("nosk_chart_file")
+pub fn c_chart_file(block: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = text(block) else { return BAD_UTF8 }
+    let f = Fields.new()
+    f.str(nosk.data.spec_of(b).file)
+    finish(f.buf.view_of(), mut out)
+}
+
+/// A ```chart block drawn as SVG. Fields in: [block, CSV text ("" for the block's inline
+/// data), its path]. Fields out: [svg, error].
+@export("nosk_chart")
+pub fn c_chart(blob: [u8], width: u32, height: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 3 { return BAD_UTF8 }
+    let spec = nosk.data.spec_of(a[0])
+    let source = if a[1].is_empty() { spec.data.clone() } else { a[1].clone() }
+    let f = Fields.new()
+    match nosk.data.parse(source, nosk.data.sniff(source, a[2]), 0) {
+        .Err(e) => { f.str(""); f.str(e) }
+        .Ok(t) => {
+            let (svg, err) = nosk.data.chart(t, spec, width.to_f64(), height.to_f64())
+            f.str(svg)
+            f.str(err)
+        }
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- graph layout
 
 /// Little-endian u32s.

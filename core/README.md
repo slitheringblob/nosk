@@ -21,6 +21,7 @@ graph of notes is built and laid out, and what paper a PDF is.
 | `cite.blood` | Pandoc citations (`[see @key, p. 3; -@b]`, `@key`): finding them, resolving citekeys to notes, author-date formatting, the reference list, the `@` menu |
 | `templates.blood` | Templates: filling in a template for a new note (with `nosk-template`), inserting one (properties merged), the starter set |
 | `query.blood` | Dataview-style queries: lexer, parser, evaluator over properties, inline fields and `file.*`; TABLE, LIST and TASK answers |
+| `data.blood` | CSV/TSV tables (Blood's `csv` package), number detection, ```chart specs, SVG line/bar/scatter charts |
 | `bibtex.blood` | BibTeX in and out: parsing (macros, `#`, months), LaTeX to Unicode, names, import as literature notes (deduped), export |
 | `abi.blood` | The WebAssembly exports `core.js` calls |
 

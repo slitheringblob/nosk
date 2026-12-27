@@ -1,0 +1,436 @@
+namespace nosk.data
+
+// Data: CSV/TSV files as tables (Blood's csv package), and charts of them as SVG, for the CSV
+// viewer and ```chart blocks. Charts follow nosk's chart rules: one y axis, 2px lines, 8px
+// markers with a surface ring, rounded bar ends on the baseline with 2px gaps, recessive grid,
+// a legend from two series, direct labels at line ends for up to four, text in text colours
+// (series colours are classes: chart__s1..chart__s8), and a data-tip on every mark for hover.
+
+/// A table: column names, rows (padded to the header's width), which columns are numbers.
+pub struct Table {
+    pub headers: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub numeric: Vec<bool> = []
+}
+
+/// The delimiter a file most likely uses: tab for .tsv, else whichever of , ; tab is most
+/// common in the first line.
+pub fn sniff(text: str, path: str) -> u8 {
+    if std.text.lower(path).ends_with(".tsv") { return '\t' }
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let first = text[..std.num.min(end, text.len())].clone()
+    let commas: u64 = 0
+    let semis: u64 = 0
+    let tabs: u64 = 0
+    for i in 0..first.len() {
+        let b = first.byte(i)
+        if b == ',' { commas += 1 } else if b == ';' { semis += 1 } else if b == '\t' { tabs += 1 }
+    }
+    if tabs > commas && tabs >= semis { '\t' } else if semis > commas { ';' } else { ',' }
+}
+
+/// Parse CSV text; the first row names the columns. At most `max_rows` rows (0: all).
+pub fn parse(text: str, delimiter: u8, max_rows: u64) -> Result<Table, str> {
+    let data = std.bytes.of_str(text)
+    let opts = csv.Options { delimiter }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let out = Table {}
+    let first = true
+    loop {
+        let got = cur.next_record(data, opts, mut rec) catch { _ => return .Err("this isn't valid CSV (a quote isn't closed?)") }
+        let .Some(_) = got else { break }
+        let cells: Vec<str> = []
+        for i in 0..rec.len() {
+            // A cell that isn't UTF-8 (a Latin-1 export) is shown with its bad bytes replaced.
+            cells.push(std.text.from_utf8_lossy(rec.field(i)))
+        }
+        if first {
+            first = false
+            for i in 0..cells.len() {
+                let name = cells[i].trim().clone()
+                out.headers.push(if name.is_empty() { "column ${i + 1}" } else { name })
+            }
+            continue
+        }
+        // Skip blank lines.
+        if (cells.all { c => c.trim().is_empty() }) { continue }
+        while cells.len() < out.headers.len() { cells.push("") }
+        while cells.len() > out.headers.len() { out.headers.push("column ${out.headers.len() + 1}") }
+        out.rows.push(cells)
+        if max_rows > 0 && out.rows.len() >= max_rows { break }
+    }
+    for c in 0..out.headers.len() {
+        let any = false
+        let all = for row in out.rows {
+            let cell = if c < row.len() { row[c].trim() } else { "" }
+            if cell.is_empty() { continue }
+            any = true
+            if number(cell) is .None { break false }
+        } else {
+            true
+        }
+        out.numeric.push(any && all)
+    }
+    // Rows that came before a wider row get the new columns too.
+    for row in mut out.rows { while row.len() < out.headers.len() { row.push("") } }
+    .Ok(out)
+}
+
+/// A cell as a number: "3", "-0.5", "1e-3", "12%" (as 12), "1,234" (as 1234).
+pub fn number(cell: str) -> Option<f64> {
+    let t = cell.trim()
+    if t.is_empty() { return .None }
+    let s = ""
+    for c: u32 in t.chars() {
+        if c == ',' || c == '%' || c == '_' { continue }
+        s.push(std.text.from_scalar(c))
+    }
+    if s.is_empty() { return .None }
+    let b = s.byte(0)
+    if !(std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.') { return .None }
+    .Some(std.num.parse_f64(s) catch { Malformed => return .None })
+}
+
+/// Summary of a numeric column: count, min, max, mean, sum.
+@derive(Copy)
+pub struct Stats {
+    pub count: u64 = 0
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    pub mean: f64 = 0.0
+    pub sum: f64 = 0.0
+}
+
+pub fn stats(t: Table, col: u64) -> Stats {
+    let s = Stats {}
+    for row in t.rows {
+        let .Some(x) = number(row[col]) else { continue }
+        if s.count == 0 { s.min = x; s.max = x }
+        if x < s.min { s.min = x }
+        if x > s.max { s.max = x }
+        s.sum += x
+        s.count += 1
+    }
+    if s.count > 0 { s.mean = s.sum / s.count.to_f64() }
+    s
+}
+
+// ---------------------------------------------------------------- chart specs
+
+/// What to draw: kind ("line", "bar" or "scatter"), the x column and the y columns.
+pub struct Spec {
+    pub kind: str = ""
+    pub file: str = ""
+    pub x: str = ""
+    pub y: Vec<str> = []
+    pub title: str = ""
+    /// Inline CSV, when the block has no `file:`.
+    pub data: str = ""
+}
+
+/// A ```chart block: `key: value` lines (file, type, x, y, title), then optional inline CSV.
+pub fn spec_of(block: str) -> Spec {
+    let s = Spec {}
+    let data = ""
+    let in_data = false
+    for raw in block.split("\n") {
+        let line = raw.trim_end().clone()
+        if !in_data {
+            if line.trim().is_empty() { continue }
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            let key = if colon < line.len() { std.text.lower(line[..colon].trim()) } else { "" }
+            let value = if colon < line.len() { line[colon + 1..].trim().clone() } else { "" }
+            if key == "file" || key == "data" { s.file = strip_link(value); continue }
+            if key == "type" || key == "kind" { s.kind = std.text.lower(value); continue }
+            if key == "x" { s.x = value; continue }
+            if key == "y" {
+                for part in value.split(",") { if !part.trim().is_empty() { s.y.push(part.trim().clone()) } }
+                continue
+            }
+            if key == "title" { s.title = value; continue }
+            in_data = true
+        }
+        data.push(line)
+        data.push("\n")
+    }
+    let trimmed = data.trim_end().clone()
+    s.data = if trimmed.is_empty() { "" } else { "$trimmed\n" }
+    s
+}
+
+priv fn strip_link(v: str) -> str {
+    let t = v.trim().trim_matches("\"").trim()
+    if t.starts_with("[[") && t.ends_with("]]") && t.len() > 4 { return nosk.links.parse_link_target(t[2..t.len() - 2]).target }
+    t.clone()
+}
+
+// ---------------------------------------------------------------- charts
+
+priv fn floor_f(x: f64) -> f64 {
+    let i = x.to_i64().to_f64()
+    if i > x { i - 1.0 } else { i }
+}
+
+priv fn ceil_f(x: f64) -> f64 {
+    let i = x.to_i64().to_f64()
+    if i < x { i + 1.0 } else { i }
+}
+
+/// A round step near range / count: 1, 2 or 5 times a power of ten.
+priv fn nice_step(range: f64, count: f64) -> f64 {
+    let raw = if range > 0.0 { range / count } else { 1.0 }
+    let mag: f64 = 1.0
+    while mag * 10.0 <= raw { mag *= 10.0 }
+    while mag > raw { mag /= 10.0 }
+    let f = raw / mag
+    let k = if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 5.0 { 5.0 } else { 10.0 }
+    k * mag
+}
+
+/// Decimals to show a step's multiples cleanly.
+priv fn decimals_for(step: f64) -> u8 {
+    let d: u8 = 0
+    let s = step
+    while d < 6 && (s - floor_f(s + 0.0000001)).abs() > 0.000001 {
+        s *= 10.0
+        d += 1
+    }
+    d
+}
+
+priv fn fmt(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, decimals)
+    if s == "-0" { "0" } else { s }
+}
+
+/// A number for a tooltip: up to 4 decimals, no trailing zeros.
+priv fn fmt_value(x: f64) -> str { fmt(x, 4) }
+
+priv fn esc(s: str) -> str {
+    let out = ""
+    nosk.text.push_escaped_text(mut out, s)
+    out.replace("\"", "&quot;")
+}
+
+priv fn px(x: f64) -> str { fmt(x, 1) }
+
+/// Axis: a nice [lo, hi] with its ticks.
+@derive(Copy)
+priv struct Axis {
+    lo: f64
+    hi: f64
+    step: f64
+    decimals: u8
+}
+
+priv fn axis(lo0: f64, hi0: f64, zero: bool) -> Axis {
+    let lo = if zero { lo0.min(0.0) } else { lo0 }
+    let hi = if zero { hi0.max(0.0) } else { hi0 }
+    if hi == lo {
+        let pad = if hi == 0.0 { 1.0 } else { hi.abs() / 2.0 }
+        lo -= pad
+        hi += pad
+        if zero && lo0 >= 0.0 { lo = 0.0 }
+    }
+    let step = nice_step(hi - lo, 5.0)
+    let a = floor_f(lo / step) * step
+    let b = ceil_f(hi / step) * step
+    Axis { lo: a, hi: b, step, decimals: decimals_for(step) }
+}
+
+/// An SVG chart of `t` per `spec`, `width` × `height` (viewBox units; it scales to its box).
+/// Returns (svg, "") or ("", what's wrong).
+pub fn chart(t: Table, spec: Spec, width: f64, height: f64) -> (str, str) {
+    if t.headers.is_empty() || t.rows.is_empty() { return ("", "no data to chart") }
+    let xi = if spec.x.is_empty() { 0 } else { (column(t, spec.x) ?? 9999) }
+    if xi == 9999 { return ("", "no column named \"${spec.x}\"") }
+    let ys: Vec<u64> = []
+    if spec.y.is_empty() {
+        for c in 0..t.headers.len() { if c != xi && t.numeric[c] { ys.push(c) } }
+    } else {
+        for name in spec.y {
+            let .Some(c) = column(t, name) else { return ("", "no column named \"$name\"") }
+            ys.push(c)
+        }
+    }
+    if ys.is_empty() { return ("", "no number columns to chart; name one with y:") }
+    let x_numeric = t.numeric[xi]
+    let kind = if spec.kind.is_empty() { if x_numeric { "line" } else { "bar" } } else { spec.kind.clone() }
+    if kind != "line" && kind != "bar" && kind != "scatter" { return ("", "type is line, bar or scatter, not \"$kind\"") }
+    let cap: u64 = if kind == "scatter" { 3 } else { 8 }
+    if ys.len() > cap { return ("", "a $kind chart shows at most $cap series; pick them with y:") }
+    if kind == "scatter" && !x_numeric { return ("", "a scatter chart needs a number column for x") }
+
+    // Points: per series, (x position source, y) with x as number or category index.
+    let cats: Vec<str> = []
+    let xs: Vec<f64> = []
+    for row in t.rows {
+        if x_numeric && kind != "bar" {
+            xs.push(number(row[xi]) ?? 0.0)
+        } else {
+            let label = row[xi].trim().clone()
+            let idx = cats.len()
+            for i in 0..cats.len() {
+                if cats[i] == label { idx = i; break }
+            }
+            if idx == cats.len() { cats.push(label) }
+            xs.push(idx.to_f64())
+        }
+    }
+    let ylo: f64 = 0.0
+    let yhi: f64 = 0.0
+    let have = false
+    for c in ys {
+        for row in t.rows {
+            let .Some(v) = number(row[c]) else { continue }
+            if !have { ylo = v; yhi = v; have = true }
+            ylo = ylo.min(v)
+            yhi = yhi.max(v)
+        }
+    }
+    if !have { return ("", "the y columns have no numbers") }
+    let ya = axis(ylo, yhi, kind == "bar")
+    let categorical = !(x_numeric && kind != "bar")
+    let xlo: f64 = 0.0
+    let xhi: f64 = 0.0
+    for i in 0..xs.len() {
+        if i == 0 { xlo = xs[i]; xhi = xs[i] }
+        xlo = xlo.min(xs[i])
+        xhi = xhi.max(xs[i])
+    }
+    let xa = if categorical { Axis { lo: 0.0, hi: cats.len().to_f64(), step: 1.0, decimals: 0 } } else { axis(xlo, xhi, false) }
+
+    let n = ys.len()
+    let direct = kind == "line" && n >= 1 && n <= 4
+    let legend = n >= 2
+    let title_h: f64 = if spec.title.is_empty() { 0.0 } else { 22.0 }
+    let legend_h: f64 = if legend { 22.0 } else { 0.0 }
+    let left: f64 = 56.0
+    let right: f64 = if direct && n >= 2 { 104.0 } else { 16.0 }
+    let top: f64 = 12.0 + title_h + legend_h
+    let bottom: f64 = 40.0
+    let pw = width - left - right
+    let ph = height - top - bottom
+    let out = ""
+    out.push("<svg class=\"chart chart--$kind\" viewBox=\"0 0 ${px(width)} ${px(height)}\" role=\"img\" aria-label=\"${esc(if spec.title.is_empty() { "chart" } else { spec.title })}\">")
+    if !spec.title.is_empty() { out.push("<text class=\"chart__title\" x=\"$left\" y=\"16\">${esc(spec.title)}</text>") }
+    if legend {
+        let lx = left
+        let ly = 12.0 + title_h + 6.0
+        for k in 0..n {
+            out.push("<rect class=\"chart__swatch chart__s${k % 8 + 1}\" x=\"${px(lx)}\" y=\"${px(ly - 8.0)}\" width=\"10\" height=\"10\" rx=\"2\"/>")
+            out.push("<text class=\"chart__legend\" x=\"${px(lx + 14.0)}\" y=\"${px(ly + 1.0)}\">${esc(t.headers[ys[k]])}</text>")
+            lx += 24.0 + std.text.char_count(t.headers[ys[k]]).to_f64() * 7.0
+        }
+    }
+    // Grid and y ticks.
+    let yv = ya.lo
+    while yv <= ya.hi + ya.step / 2.0 {
+        let y = top + ph - (yv - ya.lo) / (ya.hi - ya.lo) * ph
+        out.push("<line class=\"chart__grid${if yv == 0.0 { " chart__zero" } else { "" }}\" x1=\"$left\" x2=\"${px(left + pw)}\" y1=\"${px(y)}\" y2=\"${px(y)}\"/>")
+        out.push("<text class=\"chart__tick chart__tick--y\" x=\"${px(left - 6.0)}\" y=\"${px(y + 4.0)}\">${fmt(yv, ya.decimals)}</text>")
+        yv += ya.step
+    }
+    // X ticks.
+    let band = if categorical { pw / std.num.max(cats.len(), 1).to_f64() } else { 0.0 }
+    if categorical {
+        let every = std.num.max(1, (cats.len().to_f64() / (pw / 70.0)).to_u64() + 1)
+        for i in 0..cats.len() {
+            if i % every != 0 { continue }
+            let cx = left + band * (i.to_f64() + 0.5)
+            out.push("<text class=\"chart__tick chart__tick--x\" x=\"${px(cx)}\" y=\"${px(top + ph + 18.0)}\">${esc(cats[i])}</text>")
+        }
+    } else {
+        let xv = xa.lo
+        while xv <= xa.hi + xa.step / 2.0 {
+            let x = left + (xv - xa.lo) / (xa.hi - xa.lo) * pw
+            out.push("<text class=\"chart__tick chart__tick--x\" x=\"${px(x)}\" y=\"${px(top + ph + 18.0)}\">${fmt(xv, xa.decimals)}</text>")
+            xv += xa.step
+        }
+    }
+    out.push("<text class=\"chart__axis-label\" x=\"${px(left + pw / 2.0)}\" y=\"${px(height - 6.0)}\">${esc(t.headers[xi])}</text>")
+
+    let base = top + ph - (0.0f64.max(ya.lo).min(ya.hi) - ya.lo) / (ya.hi - ya.lo) * ph
+    if kind == "bar" {
+        // Grouped bars per category: 2px between bars, rounded ends on the value side.
+        let gap: f64 = 2.0
+        let bw = ((band * 0.7 - gap * (n.to_f64() - 1.0)) / n.to_f64()).max(1.0).min(48.0)
+        let inner = bw * n.to_f64() + gap * (n.to_f64() - 1.0)
+        for k in 0..n {
+            for r in 0..t.rows.len() {
+                let .Some(v) = number(t.rows[r][ys[k]]) else { continue }
+                let x0 = left + band * xs[r] + (band - inner) / 2.0 + k.to_f64() * (bw + gap)
+                let y = top + ph - (v - ya.lo) / (ya.hi - ya.lo) * ph
+                let tip = esc("${t.rows[r][xi]} · ${t.headers[ys[k]]}: ${fmt_value(v)}")
+                out.push(bar_path(x0, bw, base, y, k, tip))
+            }
+        }
+    } else {
+        let ends: Vec<(f64, u64)> = []
+        for k in 0..n {
+            let pts: Vec<(f64, f64, u64)> = []
+            for r in 0..t.rows.len() {
+                let .Some(v) = number(t.rows[r][ys[k]]) else { continue }
+                let x = if categorical { left + band * (xs[r] + 0.5) } else { left + (xs[r] - xa.lo) / (xa.hi - xa.lo) * pw }
+                let y = top + ph - (v - ya.lo) / (ya.hi - ya.lo) * ph
+                pts.push((x, y, r))
+            }
+            if kind == "line" {
+                // Lines join points in x order.
+                pts.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+                let d = ""
+                for i in 0..pts.len() {
+                    d.push(if i == 0 { "M" } else { "L" })
+                    d.push("${px(pts[i].0)} ${px(pts[i].1)}")
+                }
+                out.push("<path class=\"chart__line chart__s${k % 8 + 1}\" d=\"$d\"/>")
+                if pts.len() > 0 { ends.push((pts[pts.len() - 1].1, k)) }
+            }
+            // Markers when there are few points (always for scatter); a hit target on each.
+            let marks = kind == "scatter" || pts.len() <= 16
+            for p in pts {
+                let v = number(t.rows[p.2][ys[k]]) ?? 0.0
+                let tip = esc("${t.headers[xi]} ${t.rows[p.2][xi]} · ${t.headers[ys[k]]}: ${fmt_value(v)}")
+                if marks { out.push("<circle class=\"chart__dot chart__s${k % 8 + 1}\" cx=\"${px(p.0)}\" cy=\"${px(p.1)}\" r=\"4\"/>") }
+                out.push("<circle class=\"chart__hit\" cx=\"${px(p.0)}\" cy=\"${px(p.1)}\" r=\"9\" data-tip=\"$tip\"/>")
+            }
+        }
+        if direct && n >= 2 {
+            // Names at line ends, pushed apart so they don't overlap.
+            ends.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+            let last: f64 = -1000.0
+            for e in ends {
+                let y = e.0.max(last + 13.0)
+                last = y
+                out.push("<text class=\"chart__label\" x=\"${px(left + pw + 8.0)}\" y=\"${px(y + 4.0)}\">${esc(t.headers[ys[e.1]])}</text>")
+            }
+        }
+    }
+    out.push("</svg>")
+    (out, "")
+}
+
+/// A bar from the baseline to `y`, its value end rounded (4px).
+priv fn bar_path(x: f64, w: f64, base: f64, y: f64, k: u64, tip: str) -> str {
+    let h = (base - y).abs()
+    let r = 4.0f64.min(w / 2.0).min(h)
+    let d = if y <= base {
+        "M${px(x)} ${px(base)}V${px(y + r)}Q${px(x)} ${px(y)} ${px(x + r)} ${px(y)}H${px(x + w - r)}Q${px(x + w)} ${px(y)} ${px(x + w)} ${px(y + r)}V${px(base)}Z"
+    } else {
+        "M${px(x)} ${px(base)}V${px(y - r)}Q${px(x)} ${px(y)} ${px(x + r)} ${px(y)}H${px(x + w - r)}Q${px(x + w)} ${px(y)} ${px(x + w)} ${px(y - r)}V${px(base)}Z"
+    }
+    "<path class=\"chart__bar chart__s${k % 8 + 1}\" d=\"$d\" data-tip=\"$tip\"/>"
+}
+
+/// A column by name (case-insensitive), or by 1-based number.
+pub fn column(t: Table, name: str) -> Option<u64> {
+    let want = std.text.lower(name.trim())
+    for i in 0..t.headers.len() {
+        if std.text.lower(t.headers[i]) == want { return .Some(i) }
+    }
+    let n = std.num.parse_u64(want) ?? 0
+    if n >= 1 && n <= t.headers.len() { return .Some(n - 1) }
+    .None
+}

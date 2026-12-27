@@ -109,6 +109,12 @@ cd frontend && npm run vendor                                             # refr
   `app.js`); cells are markdown, rendered inline. A note with a query re-renders on any vault
   change (`showingQuery`), keeping reading view; ticking a TASK result rewrites that line of
   its note (`toggleQueryTask`, which re-checks the line first).
+- **Data** (`data-view.js`, `css/data.css`, core `data.blood` on Blood's `csv` package): the
+  core parses CSV (`csvTable`) and draws charts as SVG (`chartSvg`) with classes, not colours:
+  series colours are `--chart-s1..8` in `data.css`, validated for both themes; keep their
+  order. `render.js` turns ```chart blocks and `![[x.csv]]` into placeholders that `hydrate`
+  fills (`hydrateData`); `showFile` opens .csv/.tsv in `showCsv`. Notes with charts re-render
+  when a CSV changes (`showingData`).
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to
