@@ -255,6 +255,22 @@ export class CoreVault {
         return { skipped: Number(f[0] ?? 0), notes };
     }
 
+    /**
+     * Run a query (Dataview's language) written in the note at `from`: { kind, error, headers,
+     * rows: [{ path, cells }] }. TASK rows' cells are [line, status, text].
+     */
+    query(source, { from = '', today = '' } = {}) {
+        const f = core.fields('nosk_query', [this.handle], [writeFields([source, from, today])]);
+        if (!f.length) return { kind: '', error: 'nosk core: no answer', headers: [], rows: [] };
+        const [kind, error] = f;
+        const width = Number(f[2]);
+        const headers = kind === 'table' ? f.slice(3, 3 + width) : [];
+        const rows = [];
+        for (let i = 3 + headers.length; i + width < f.length + 1; i += width + 1)
+            rows.push({ path: f[i], cells: f.slice(i + 1, i + 1 + width) });
+        return { kind, error, headers, rows };
+    }
+
     tags() {
         const f = core.fields('nosk_tags', [this.handle], []);
         const out = [];

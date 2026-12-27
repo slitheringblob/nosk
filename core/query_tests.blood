@@ -1,0 +1,93 @@
+namespace nosk.query_tests
+
+priv fn vault() -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    v.set("Papers/Attention.md", .Note, "---\ntitle: Attention Is All You Need\nyear: 2017\nstatus: read\ntags: [paper, ml]\nrating: 5\n---\nTransformers. See [[Ideas/Scaling]].\n")
+    v.set("Papers/ResNet.md", .Note, "---\ntitle: Deep Residual Learning\nyear: 2016\nstatus: unread\ntags: [paper, vision]\n---\nrating:: 4\n")
+    v.set("Papers/BERT.md", .Note, "---\ntitle: BERT\nyear: 2019\nstatus: reading\ntags: [paper, ml/nlp]\n---\nUses [[Papers/Attention]]. [rating:: 3]\n")
+    v.set("Ideas/Scaling.md", .Note, "---\ntags: [idea]\n---\n- [ ] read more on scaling laws\n- [x] write the summary\n* [ ] ask Ana\n```\n- [ ] not a task\n```\n")
+    v.set("Daily/2026-12-27.md", .Note, "Today [[Papers/Attention]]\n1. [ ] numbered task\n")
+    v
+}
+
+priv fn table(q: str) -> nosk.query.Answer {
+    let v = vault()
+    nosk.query.run(mut v, q, "Home.md", "2026-12-27")
+}
+
+priv fn names(a: nosk.query.Answer) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.rows { out.push(nosk.links.display_name(r[0])) }
+    out
+}
+
+test "a TABLE from a tag, filtered and sorted" {
+    let a = table("TABLE year, status FROM #paper WHERE year >= 2017 SORT year DESC")
+    assert a.error == ""
+    assert a.headers == ["File", "year", "status"]
+    assert names(a) == ["BERT", "Attention"]
+    assert a.rows[0][1] == "[[Papers/BERT|BERT]]"
+    assert a.rows[0][2] == "2019" && a.rows[0][3] == "reading"
+}
+
+test "nested tags count for their parent, and FROM combines with and / or / -" {
+    assert names(table("LIST FROM #ml")) == ["Attention", "BERT"]
+    assert names(table("LIST FROM #paper and -#ml")) == ["ResNet"]
+    assert names(table("LIST FROM #idea or \"Daily\"")) == ["2026-12-27", "Scaling"]
+}
+
+test "inline fields, both kinds, and names with AS" {
+    let a = table("TABLE WITHOUT ID file.name AS \"Paper\", rating AS Stars FROM \"Papers\" SORT rating DESC")
+    assert a.headers == ["Paper", "Stars"]
+    assert a.rows.len() == 3
+    assert a.rows[0][1] == "Attention" && a.rows[0][2] == "5"
+    assert a.rows[1][1] == "ResNet" && a.rows[1][2] == "4"
+    assert a.rows[2][1] == "BERT" && a.rows[2][2] == "3"
+}
+
+test "[[links]] in FROM: notes linking to it, and outgoing" {
+    assert names(table("LIST FROM [[Papers/Attention]]")) == ["2026-12-27", "BERT"]
+    assert names(table("LIST FROM outgoing([[Papers/Attention]])")) == ["Scaling"]
+}
+
+test "functions, booleans, and missing values" {
+    assert names(table("LIST FROM #paper WHERE contains(file.tags, \"#vision\")")) == ["ResNet"]
+    assert names(table("LIST FROM #paper WHERE icontains(title, \"bert\")")) == ["BERT"]
+    assert names(table("LIST WHERE length(file.outlinks) > 0 AND !contains(file.path, \"Daily\")")) == ["Attention", "BERT"]
+    // A note without a year isn't "before 2018".
+    assert names(table("LIST WHERE year < 2018")) == ["Attention", "ResNet"]
+    let a = table("TABLE default(status, \"-\") AS s, round(year / 1000, 1) AS k FROM \"Ideas\"")
+    assert a.rows[0][2] == "-" && a.rows[0][3] == ""
+    let b = table("LIST status + \" (\" + year + \")\" FROM #paper SORT file.name")
+    assert b.rows[0][1] == "[[Papers/Attention|Attention]]: read (2017)"
+}
+
+test "TASK lists open and done tasks, outside code, with their lines" {
+    let a = table("TASK FROM \"Ideas\" WHERE !completed")
+    assert a.kind == "task"
+    assert a.rows.len() == 2
+    assert a.rows[0] == ["Ideas/Scaling.md", "4", " ", "read more on scaling laws"]
+    assert a.rows[1][3] == "ask Ana"
+    assert table("TASK WHERE completed").rows.len() == 1
+    assert table("TASK FROM \"Daily\"").rows[0][3] == "numbered task"
+}
+
+test "dates: date(today), file.day" {
+    assert names(table("LIST WHERE file.day = date(today)")) == ["2026-12-27"]
+}
+
+test "errors say what's wrong" {
+    assert table("SELECT * FROM x").error == "a query starts with TABLE, LIST or TASK"
+    assert table("TABLE year FROM #paper GROUP BY status").error == "GROUP BY and FLATTEN aren't supported yet"
+    assert table("LIST WHERE title = \"open").error.contains("isn't closed")
+    assert table("LIST LIMIT many").error == "LIMIT needs a number"
+}
+
+test "LIMIT and the default order by name" {
+    assert names(table("LIST FROM #paper LIMIT 2")) == ["Attention", "BERT"]
+}
+
+test "inline field parsing" {
+    let f = nosk.query.inline_fields("Rating:: 5\n- Due Date:: 2027-01-01\ntext [mood:: good] and (energy:: low)\n**bold**:: no\n")
+    assert f == [("rating", "5"), ("due-date", "2027-01-01"), ("mood", "good"), ("energy", "low")]
+}

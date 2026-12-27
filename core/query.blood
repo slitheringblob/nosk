@@ -1,0 +1,906 @@
+namespace nosk.query
+
+// Queries over the vault, in Dataview's language, so ```dataview blocks from an Obsidian vault
+// work in nosk (```query is the same):
+//
+//   TABLE [WITHOUT ID] expr [AS "Name"], ...  |  LIST [expr]  |  TASK
+//   FROM #tag | "folder" | [[note]] (notes linking to it) | outgoing([[note]]), with and, or, -
+//   WHERE expr          SORT expr [ASC|DESC], ...          LIMIT n
+//
+// Fields are a note's properties, its `key:: value` inline fields, and file.name, file.path,
+// file.folder, file.link, file.tags, file.outlinks, file.inlinks, file.size, file.day; in TASK
+// queries also text, completed, status and line. Functions: contains, icontains, length, lower,
+// upper, default, number, round, join, startswith, endswith, choice, date, nonnull.
+
+/// A value.
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Bool(bool)
+    Num(f64)
+    Text(str)
+    List(Vec<Val>)
+}
+
+// ---------------------------------------------------------------- tokens
+
+@derive(Eq, Show)
+priv enum Tok {
+    Word(str)
+    Str(str)
+    Num(f64)
+    Tag(str)
+    Link(str)
+    Op(str)
+}
+
+priv struct Lexed {
+    toks: Vec<Tok> = []
+    /// Byte offsets of each token in the query, for column names.
+    starts: Vec<u64> = []
+    ends: Vec<u64> = []
+}
+
+priv fn word_byte(b: u8) -> bool { std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.' || b >= 0x80 }
+
+priv fn lex(q: str) -> Result<Lexed, str> {
+    let out = Lexed {}
+    let n = q.len()
+    let i: u64 = 0
+    while i < n {
+        let b = q.byte(i)
+        if std.text.is_ascii_space(b) { i += 1; continue }
+        let start = i
+        if b == '"' {
+            let s = ""
+            i += 1
+            while i < n && q.byte(i) != '"' {
+                if q.byte(i) == '\\' && i + 1 < n { i += 1 }
+                let w = std.num.min(std.text.scalar_len(q.byte(i)), n - i)
+                s.push(q[i..i + w])
+                i += w
+            }
+            if i >= n { return .Err("a string isn't closed: add a \"") }
+            i += 1
+            out.toks.push(.Str(s))
+        } else if b == '[' && i + 1 < n && q.byte(i + 1) == '[' {
+            let close = q.find_from("]]", i + 2) catch { NotFound => return .Err("a [[link]] isn't closed") }
+            out.toks.push(.Link(q[i + 2..close].clone()))
+            i = close + 2
+        } else if b == '#' && i + 1 < n && nosk.note.tag_len(q, i + 1) > 0 {
+            let len = nosk.note.tag_len(q, i + 1)
+            out.toks.push(.Tag(std.text.lower(q[i + 1..i + 1 + len])))
+            i += 1 + len
+        } else if std.text.is_ascii_digit(b) {
+            while i < n && (std.text.is_ascii_digit(q.byte(i)) || q.byte(i) == '.') { i += 1 }
+            let num = std.num.parse_f64(q[start..i]) catch { Malformed => return .Err("bad number: ${q[start..i]}") }
+            out.toks.push(.Num(num))
+        } else if word_byte(b) {
+            // Letters, digits, _ and . ("file.name"); a - between letters too ("nosk-template").
+            while i < n && (word_byte(q.byte(i)) || (q.byte(i) == '-' && i + 1 < n && word_byte(q.byte(i + 1)) && i > start)) {
+                i += std.num.min(std.text.scalar_len(q.byte(i)), n - i)
+            }
+            out.toks.push(.Word(q[start..i].clone()))
+        } else {
+            let two = if i + 1 < n { q[i..i + 2].clone() } else { "" }
+            if two == "!=" || two == "<=" || two == ">=" || two == "==" {
+                out.toks.push(.Op(if two == "==" { "=" } else { two }))
+                i += 2
+            } else if b == '=' || b == '<' || b == '>' || b == '+' || b == '-' || b == '*' || b == '/' || b == '(' || b == ')' || b == ',' || b == '[' || b == ']' || b == '!' {
+                out.toks.push(.Op(q[i..i + 1].clone()))
+                i += 1
+            } else {
+                return .Err("unexpected \"${q[i..i + std.num.min(std.text.scalar_len(b), n - i)]}\"")
+            }
+        }
+        out.starts.push(start)
+        out.ends.push(i)
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------- syntax
+
+/// An expression. Children sit in Vecs.
+@derive(Show)
+pub enum Expr {
+    Lit(Val)
+    Field(str)
+    Not(Vec<Expr>)
+    Neg(Vec<Expr>)
+    Bin(str, Vec<Expr>)
+    Call(str, Vec<Expr>)
+    Items(Vec<Expr>)
+}
+
+/// Where notes come from.
+@derive(Show)
+pub enum Src {
+    All
+    Tag(str)
+    Folder(str)
+    Incoming(str)
+    Outgoing(str)
+    Not(Vec<Src>)
+    And(Vec<Src>)
+    Or(Vec<Src>)
+}
+
+pub struct Query {
+    /// "table", "list" or "task".
+    pub kind: str
+    pub without_id: bool = false
+    pub columns: Vec<Expr> = []
+    pub names: Vec<str> = []
+    pub from: Src = .All
+    pub wheres: Vec<Expr> = []
+    pub sorts: Vec<Expr> = []
+    pub descending: Vec<bool> = []
+    pub limit: u64 = 0
+}
+
+priv struct Parser {
+    q: str
+    lx: Lexed
+    at: u64 = 0
+}
+
+priv fn Parser.peek(p: Parser) -> Option<Tok> { if p.at < p.lx.toks.len() { .Some(p.lx.toks[p.at].clone()) } else { .None } }
+
+priv fn Parser.is_word(p: Parser, w: str) -> bool {
+    p.peek() is .Some(.Word(x)) && std.text.lower(x) == w
+}
+
+priv fn Parser.is_op(p: Parser, o: str) -> bool {
+    p.peek() is .Some(.Op(x)) && x == o
+}
+
+priv fn Parser.eat_word(mut p: Parser, w: str) -> bool {
+    if p.is_word(w) { p.at += 1; return true }
+    false
+}
+
+priv fn Parser.eat_op(mut p: Parser, o: str) -> bool {
+    if p.is_op(o) { p.at += 1; return true }
+    false
+}
+
+priv fn Parser.at_clause(p: Parser) -> bool {
+    p.at >= p.lx.toks.len() || p.is_word("from") || p.is_word("where") || p.is_word("sort") || p.is_word("limit")
+        || p.is_word("group") || p.is_word("flatten")
+}
+
+pub fn parse(q: str) -> Result<Query, str> {
+    let lx = lex(q)?
+    let p = Parser { q: q.clone(), lx }
+    let kind = if p.eat_word("table") { "table" } else if p.eat_word("list") { "list" } else if p.eat_word("task") { "task" } else if p.eat_word("calendar") {
+        return .Err("CALENDAR queries aren't supported; use TABLE, LIST or TASK")
+    } else {
+        return .Err("a query starts with TABLE, LIST or TASK")
+    }
+    let out = Query { kind: kind.clone() }
+    if kind != "task" && p.is_word("without") {
+        p.at += 1
+        if !p.eat_word("id") { return .Err("WITHOUT needs ID") }
+        out.without_id = true
+    }
+    if kind == "table" {
+        while !p.at_clause() {
+            let start = p.at
+            let e = parse_or(mut p)?
+            let name = if p.eat_word("as") {
+                match p.peek() {
+                    .Some(.Str(s)) => { p.at += 1; s }
+                    .Some(.Word(w)) => { p.at += 1; w }
+                    _ => return .Err("AS needs a name")
+                }
+            } else {
+                q[p.lx.starts[start]..p.lx.ends[p.at - 1]].clone()
+            }
+            out.columns.push(e)
+            out.names.push(name)
+            if !p.eat_op(",") { break }
+        }
+    } else if kind == "list" && !p.at_clause() {
+        out.columns.push(parse_or(mut p)?)
+        out.names.push("")
+    }
+    while p.at < p.lx.toks.len() {
+        if p.eat_word("from") {
+            out.from = parse_src_or(mut p)?
+        } else if p.eat_word("where") {
+            out.wheres.push(parse_or(mut p)?)
+        } else if p.eat_word("sort") {
+            loop {
+                out.sorts.push(parse_or(mut p)?)
+                let desc = if p.eat_word("desc") || p.eat_word("descending") { true } else {
+                    if !p.eat_word("asc") { let _ = p.eat_word("ascending") }
+                    false
+                }
+                out.descending.push(desc)
+                if !p.eat_op(",") { break }
+            }
+        } else if p.eat_word("limit") {
+            match p.peek() {
+                .Some(.Num(x)) => { p.at += 1; out.limit = x.to_u64() }
+                _ => return .Err("LIMIT needs a number")
+            }
+        } else if p.is_word("group") || p.is_word("flatten") {
+            return .Err("GROUP BY and FLATTEN aren't supported yet")
+        } else {
+            return .Err("didn't expect \"${q[p.lx.starts[p.at]..p.lx.ends[p.at]]}\" here")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_src_or(mut p: Parser) -> Result<Src, str> {
+    let parts: Vec<Src> = [parse_src_and(mut p)?]
+    while p.eat_word("or") { parts.push(parse_src_and(mut p)?) }
+    .Ok(if parts.len() == 1 { parts[0].clone() } else { .Or(parts) })
+}
+
+priv fn parse_src_and(mut p: Parser) -> Result<Src, str> {
+    let parts: Vec<Src> = [parse_src_one(mut p)?]
+    while p.eat_word("and") { parts.push(parse_src_one(mut p)?) }
+    .Ok(if parts.len() == 1 { parts[0].clone() } else { .And(parts) })
+}
+
+priv fn parse_src_one(mut p: Parser) -> Result<Src, str> {
+    if p.eat_op("-") || p.eat_op("!") { return .Ok(.Not([parse_src_one(mut p)?])) }
+    if p.eat_op("(") {
+        let inner = parse_src_or(mut p)?
+        if !p.eat_op(")") { return .Err("a ( in FROM isn't closed") }
+        return .Ok(inner)
+    }
+    match p.peek() {
+        .Some(.Tag(t)) => { p.at += 1; .Ok(.Tag(t)) }
+        .Some(.Str(s)) => { p.at += 1; .Ok(.Folder(s)) }
+        .Some(.Link(l)) => { p.at += 1; .Ok(.Incoming(l)) }
+        .Some(.Word(w)) => {
+            if std.text.lower(w) == "outgoing" {
+                p.at += 1
+                if !p.eat_op("(") { return .Err("outgoing needs ([[note]])") }
+                let .Some(.Link(l)) = p.peek() else { return .Err("outgoing needs ([[note]])") }
+                p.at += 1
+                if !p.eat_op(")") { return .Err("outgoing needs ([[note]])") }
+                return .Ok(.Outgoing(l))
+            }
+            .Err("FROM takes #tags, \"folders\" and [[links]], not \"$w\"")
+        }
+        _ => .Err("FROM needs a #tag, \"folder\" or [[link]]")
+    }
+}
+
+priv fn parse_or(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_and(mut p)?
+    while p.eat_word("or") { left = .Bin("or", [left, parse_and(mut p)?]) }
+    .Ok(left)
+}
+
+priv fn parse_and(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_cmp(mut p)?
+    while p.eat_word("and") { left = .Bin("and", [left, parse_cmp(mut p)?]) }
+    .Ok(left)
+}
+
+priv fn parse_cmp(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_add(mut p)?
+    let ops: [str; 6] = ["=", "!=", "<", ">", "<=", ">="]
+    for o in ops {
+        if p.eat_op(o) { return .Ok(.Bin(o.clone(), [left, parse_add(mut p)?])) }
+    }
+    .Ok(left)
+}
+
+priv fn parse_add(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_mul(mut p)?
+    loop {
+        if p.eat_op("+") { left = .Bin("+", [left, parse_mul(mut p)?]) }
+        else if p.eat_op("-") { left = .Bin("-", [left, parse_mul(mut p)?]) }
+        else { break }
+    }
+    .Ok(left)
+}
+
+priv fn parse_mul(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_unary(mut p)?
+    loop {
+        if p.eat_op("*") { left = .Bin("*", [left, parse_unary(mut p)?]) }
+        else if p.eat_op("/") { left = .Bin("/", [left, parse_unary(mut p)?]) }
+        else { break }
+    }
+    .Ok(left)
+}
+
+priv fn parse_unary(mut p: Parser) -> Result<Expr, str> {
+    if p.eat_op("!") { return .Ok(.Not([parse_unary(mut p)?])) }
+    if p.eat_op("-") { return .Ok(.Neg([parse_unary(mut p)?])) }
+    parse_primary(mut p)
+}
+
+priv fn parse_primary(mut p: Parser) -> Result<Expr, str> {
+    let .Some(tok) = p.peek() else { return .Err("the query ends too soon") }
+    p.at += 1
+    match tok {
+        .Num(x) => .Ok(.Lit(.Num(x)))
+        .Str(s) => .Ok(.Lit(.Text(s)))
+        .Link(l) => .Ok(.Lit(.Text("[[$l]]")))
+        .Tag(t) => .Ok(.Lit(.Text("#$t")))
+        .Op(o) => {
+            if o == "(" {
+                let inner = parse_or(mut p)?
+                if !p.eat_op(")") { return .Err("a ( isn't closed") }
+                return .Ok(inner)
+            }
+            if o == "[" {
+                let items: Vec<Expr> = []
+                if !p.eat_op("]") {
+                    loop {
+                        items.push(parse_or(mut p)?)
+                        if p.eat_op("]") { break }
+                        if !p.eat_op(",") { return .Err("a [ list isn't closed") }
+                    }
+                }
+                return .Ok(.Items(items))
+            }
+            .Err("didn't expect \"$o\"")
+        }
+        .Word(w) => {
+            let lower = std.text.lower(w)
+            if lower == "true" { return .Ok(.Lit(.Bool(true))) }
+            if lower == "false" { return .Ok(.Lit(.Bool(false))) }
+            if lower == "null" { return .Ok(.Lit(.Null)) }
+            if p.eat_op("(") {
+                let args: Vec<Expr> = []
+                if !p.eat_op(")") {
+                    loop {
+                        args.push(parse_or(mut p)?)
+                        if p.eat_op(")") { break }
+                        if !p.eat_op(",") { return .Err("$w(...) isn't closed") }
+                    }
+                }
+                return .Ok(.Call(lower, args))
+            }
+            .Ok(.Field(lower))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+/// A property's text as a value: true/false, a number, or text ("" is null).
+pub fn typed(s: str) -> Val {
+    let t = s.trim()
+    if t.is_empty() { return .Null }
+    let lower = std.text.lower(t)
+    if lower == "true" { return .Bool(true) }
+    if lower == "false" { return .Bool(false) }
+    if looks_numeric(t) {
+        let x = std.num.parse_f64(t) catch { Malformed => return .Text(t.clone()) }
+        return .Num(x)
+    }
+    .Text(t.clone())
+}
+
+priv fn looks_numeric(t: str) -> bool {
+    let i: u64 = if t.byte(0) == '-' { 1 } else { 0 }
+    if i >= t.len() { return false }
+    let dots: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '.' { dots += 1 } else if !std.text.is_ascii_digit(b) { return false }
+        i += 1
+    }
+    dots <= 1
+}
+
+pub fn truthy(v: Val) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(x) => x != 0.0
+        .Text(s) => !s.is_empty()
+        .List(items) => !items.is_empty()
+    }
+}
+
+/// A value as text for a cell: lists joined with ", ".
+pub fn show(v: Val) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(x) => {
+            // Whole numbers without ".0" (years, counts, ratings).
+            if x > -1.0e15 && x < 1.0e15 && x.to_i64().to_f64() == x { return "${x.to_i64()}" }
+            let s = ""
+            std.text.push_f64_shortest(mut s, x)
+            s
+        }
+        .Text(s) => s.clone()
+        .List(items) => {
+            let parts: Vec<str> = []
+            for it in items { parts.push(show(it)) }
+            std.text.join(parts, ", ")
+        }
+    }
+}
+
+/// A [[link]]'s target, lowercased, without an alias or .md: so [[A|x]] equals [[a.md]].
+priv fn link_key(s: str) -> Option<str> {
+    let t = s.trim()
+    if !t.starts_with("[[") || !t.ends_with("]]") || t.len() < 4 { return .None }
+    let inner = t[2..t.len() - 2].clone()
+    let target = nosk.links.parse_link_target(inner).target
+    let lower = std.text.lower(target)
+    .Some(if lower.ends_with(".md") { lower[..lower.len() - 3].clone() } else { lower })
+}
+
+priv fn num_of(v: Val) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x)
+        .Text(s) => if looks_numeric(s.trim()) { .Some(std.num.parse_f64(s.trim()) catch { Malformed => return .None }) } else { .None }
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        _ => .None
+    }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Order two values: numbers by number, text by text, null before everything.
+pub fn compare(a: Val, b: Val) -> std.Ordering {
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Null, _) => .Less
+        (_, .Null) => .Greater
+        (.Num(x), .Num(y)) => cmp_f64(x, y)
+        (.List(xs), .List(ys)) => {
+            let n = std.num.min(xs.len(), ys.len())
+            for i in 0..n {
+                let c = compare(xs[i], ys[i])
+                if c != .Equal { return c }
+            }
+            xs.len().cmp(ys.len())
+        }
+        (x, y) => {
+            if num_of(x) is .Some(nx) && num_of(y) is .Some(ny) { return cmp_f64(nx, ny) }
+            let sx = show(x)
+            let sy = show(y)
+            if link_key(sx) is .Some(kx) && link_key(sy) is .Some(ky) { return kx.cmp(ky) }
+            sx.cmp(sy)
+        }
+    }
+}
+
+priv fn equal(a: Val, b: Val) -> bool { compare(a, b) == .Equal }
+
+// ---------------------------------------------------------------- rows
+
+/// One note (or, in TASK queries, one task in it) as a query sees it.
+pub struct Row {
+    pub path: str
+    pub name: str
+    pub props: nosk.note.Props
+    pub inline: Vec<(str, str)>
+    pub tags: Vec<str>
+    pub outlinks: Vec<str>
+    pub inlinks: Vec<str>
+    pub size: u64
+    pub today: str
+    /// TASK rows: (line, status, text).
+    pub task: Option<(u64, str, str)> = .None
+}
+
+/// A key as Dataview normalizes it: lowercase, spaces to dashes.
+priv fn norm_key(k: str) -> str {
+    let out = ""
+    for c: u32 in std.text.lower(k.trim()).chars() {
+        if c == ' ' { out.push("-") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn link_to(path: str) -> str {
+    let target = if std.text.lower(path).ends_with(".md") { path[..path.len() - 3].clone() } else { path.clone() }
+    "[[$target|${nosk.links.display_name(path)}]]"
+}
+
+pub fn field(r: Row, name: str) -> Val {
+    if r.task is .Some((line, status, text)) {
+        if name == "text" { return .Text(text.clone()) }
+        if name == "status" { return .Text(status.clone()) }
+        if name == "completed" || name == "checked" { return .Bool(status == "x" || status == "X") }
+        if name == "line" { return .Num(line.to_f64()) }
+    }
+    if name.starts_with("file.") {
+        let what = name[5..].clone()
+        if what == "name" { return .Text(r.name.clone()) }
+        if what == "path" { return .Text(r.path.clone()) }
+        if what == "folder" {
+            let cut = r.path.rfind("/") catch { NotFound => return .Text("") }
+            return .Text(r.path[..cut].clone())
+        }
+        if what == "link" { return .Text(link_to(r.path)) }
+        if what == "size" { return .Num(r.size.to_f64()) }
+        if what == "tags" || what == "etags" {
+            let out: Vec<Val> = []
+            for t in r.tags { out.push(.Text("#$t")) }
+            return .List(out)
+        }
+        if what == "outlinks" || what == "inlinks" {
+            let out: Vec<Val> = []
+            for p in if what == "outlinks" { r.outlinks } else { r.inlinks } { out.push(.Text(link_to(p))) }
+            return .List(out)
+        }
+        if what == "day" {
+            if date_in(r.name) is .Some(d) { return .Text(d) }
+            return .Null
+        }
+        return .Null
+    }
+    for i in 0..r.props.keys.len() {
+        if norm_key(r.props.keys[i]) == name {
+            return match r.props.values[i] {
+                .Text(t) => typed(t)
+                .List(items) => {
+                    let out: Vec<Val> = []
+                    for it in items { out.push(typed(it)) }
+                    .List(out)
+                }
+            }
+        }
+    }
+    for pair in r.inline {
+        if pair.0 == name { return typed(pair.1) }
+    }
+    .Null
+}
+
+/// The first YYYY-MM-DD in a file name (daily notes), if any.
+priv fn date_in(name: str) -> Option<str> {
+    let n = name.len()
+    if n < 10 { return .None }
+    for i in 0..n - 9 {
+        let ok = std.text.is_ascii_digit(name.byte(i)) && std.text.is_ascii_digit(name.byte(i + 1)) && std.text.is_ascii_digit(name.byte(i + 2))
+            && std.text.is_ascii_digit(name.byte(i + 3)) && name.byte(i + 4) == '-' && std.text.is_ascii_digit(name.byte(i + 5))
+            && std.text.is_ascii_digit(name.byte(i + 6)) && name.byte(i + 7) == '-' && std.text.is_ascii_digit(name.byte(i + 8))
+            && std.text.is_ascii_digit(name.byte(i + 9))
+        if ok { return .Some(name[i..i + 10].clone()) }
+    }
+    .None
+}
+
+pub fn eval(e: Expr, r: Row) -> Val {
+    match e {
+        .Lit(v) => v.clone()
+        .Field(name) => field(r, name)
+        .Not(xs) => .Bool(!truthy(eval(xs[0], r)))
+        .Neg(xs) => match num_of(eval(xs[0], r)) { .Some(x) => .Num(0.0 - x), .None => .Null }
+        .Items(xs) => {
+            let out: Vec<Val> = []
+            for x in xs { out.push(eval(x, r)) }
+            .List(out)
+        }
+        .Bin(op, xs) => {
+            if op == "and" { return .Bool(truthy(eval(xs[0], r)) && truthy(eval(xs[1], r))) }
+            if op == "or" { return .Bool(truthy(eval(xs[0], r)) || truthy(eval(xs[1], r))) }
+            let a = eval(xs[0], r)
+            let b = eval(xs[1], r)
+            if op == "=" { return .Bool(equal(a, b)) }
+            if op == "!=" { return .Bool(!equal(a, b)) }
+            // Ordering with a missing value is false (Dataview's null sorts first, but a
+            // filter like `year > 2020` shouldn't keep notes without a year).
+            if op == "<" || op == ">" || op == "<=" || op == ">=" {
+                if a == .Null || b == .Null { return .Bool(false) }
+                let c = compare(a, b)
+                return .Bool(match op {
+                    "<" => c == .Less
+                    ">" => c == .Greater
+                    "<=" => c != .Greater
+                    _ => c != .Less
+                })
+            }
+            arith(op, a, b)
+        }
+        .Call(name, args) => call(name, args, r)
+    }
+}
+
+priv fn arith(op: str, a: Val, b: Val) -> Val {
+    if op == "+" {
+        if a is .List(xs) {
+            let out = xs.clone()
+            match b { .List(ys) => for y in ys { out.push(y.clone()) }, other => out.push(other.clone()) }
+            return .List(out)
+        }
+        if num_of(a) is .Some(x) && num_of(b) is .Some(y) && !(a is .Text(_)) && !(b is .Text(_)) { return .Num(x + y) }
+        return .Text("${show(a)}${show(b)}")
+    }
+    let .Some(x) = num_of(a) else { return .Null }
+    let .Some(y) = num_of(b) else { return .Null }
+    match op {
+        "-" => .Num(x - y)
+        "*" => .Num(x * y)
+        _ => if y == 0.0 { .Null } else { .Num(x / y) }
+    }
+}
+
+priv fn text_of(v: Val) -> str { show(v) }
+
+priv fn nth(vals: Vec<Val>, i: u64) -> Val { if i < vals.len() { vals[i].clone() } else { .Null } }
+
+priv fn call(name: str, args: Vec<Expr>, r: Row) -> Val {
+    // date(today) and date(now): today's date; date(x): the date part of x.
+    if name == "date" {
+        if args.len() == 1 && args[0] is .Field(f) && (f == "today" || f == "now") { return .Text(r.today.clone()) }
+        if args.len() != 1 { return .Null }
+        let s = text_of(eval(args[0], r))
+        return if s.len() >= 10 { .Text(s[..10].clone()) } else if s.is_empty() { .Null } else { .Text(s) }
+    }
+    let vals: Vec<Val> = []
+    for a in args { vals.push(eval(a, r)) }
+    if name == "contains" || name == "icontains" {
+        let insensitive = name == "icontains"
+        let needle = nth(vals, 1)
+        return .Bool(match nth(vals, 0) {
+            .List(items) => items.any { it => if insensitive { std.text.lower(show(it)).contains(std.text.lower(show(needle))) } else { equal(it, needle) } }
+            .Null => false
+            hay => {
+                if insensitive { std.text.lower(show(hay)).contains(std.text.lower(show(needle))) } else { show(hay).contains(show(needle)) }
+            }
+        })
+    }
+    if name == "length" {
+        return match nth(vals, 0) {
+            .List(items) => .Num(items.len().to_f64())
+            .Null => .Num(0.0)
+            other => .Num(std.text.char_count(show(other)).to_f64())
+        }
+    }
+    if name == "lower" { return .Text(std.text.lower(show(nth(vals, 0)))) }
+    if name == "upper" { return .Text(std.text.upper(show(nth(vals, 0)))) }
+    if name == "default" { return if nth(vals, 0) == .Null { nth(vals, 1) } else { nth(vals, 0) } }
+    if name == "number" { return match num_of(nth(vals, 0)) { .Some(x) => .Num(x), .None => .Null } }
+    if name == "round" {
+        let .Some(x) = num_of(nth(vals, 0)) else { return .Null }
+        let digits = (num_of(nth(vals, 1)) ?? 0.0).to_u64()
+        let s = std.text.fmt_f64_fixed(x, std.num.min(digits, 12))
+        return typed(s)
+    }
+    if name == "join" {
+        let sep = if vals.len() > 1 { show(nth(vals, 1)) } else { ", " }
+        return match nth(vals, 0) {
+            .List(items) => {
+                let parts: Vec<str> = []
+                for it in items { parts.push(show(it)) }
+                .Text(std.text.join(parts, sep))
+            }
+            other => .Text(show(other))
+        }
+    }
+    if name == "startswith" { return .Bool(show(nth(vals, 0)).starts_with(show(nth(vals, 1)))) }
+    if name == "endswith" { return .Bool(show(nth(vals, 0)).ends_with(show(nth(vals, 1)))) }
+    if name == "choice" { return if truthy(nth(vals, 0)) { nth(vals, 1) } else { nth(vals, 2) } }
+    if name == "nonnull" {
+        return match nth(vals, 0) {
+            .List(items) => {
+                let out: Vec<Val> = []
+                for it in items { if it != .Null { out.push(it.clone()) } }
+                .List(out)
+            }
+            other => other
+        }
+    }
+    .Null
+}
+
+// ---------------------------------------------------------------- running
+
+/// A query's answer: column names and rows of cells (markdown text). The first cell of each
+/// row is the note's path. TASK rows are [path, line, status, text].
+pub struct Answer {
+    pub kind: str = ""
+    pub error: str = ""
+    pub headers: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+}
+
+priv fn matches(src: Src, d: nosk.vault.Doc, incoming: Vec<str>, outgoing: Vec<Vec<str>>, folders_of: str) -> bool {
+    match src {
+        .All => true
+        .Tag(t) => d.tags.any { x => x == t || x.starts_with("$t/") }
+        .Folder(f) => {
+            let clean = f.trim_matches("/")
+            clean.is_empty() || d.path.starts_with("$clean/") || d.path == clean || d.path == "$clean.md"
+        }
+        .Incoming(_) => incoming.contains(d.path)
+        .Outgoing(_) => outgoing.any { list => list.contains(d.path) }
+        .Not(xs) => !matches(xs[0], d, incoming, outgoing, folders_of)
+        .And(xs) => xs.all { x => matches(x, d, incoming, outgoing, folders_of) }
+        .Or(xs) => xs.any { x => matches(x, d, incoming, outgoing, folders_of) }
+    }
+}
+
+/// Every [[link]] a source names, resolved from `from`, with which docs link to each.
+priv fn link_sets(mut v: nosk.vault.Vault, src: Src, from: str, mut incoming: Vec<str>, mut outgoing: Vec<Vec<str>>) {
+    match src {
+        .Incoming(l) => {
+            let target = v.links().resolve_wikilink(nosk.links.parse_link_target(l).target, from) ?? ""
+            for d in v.docs() {
+                if d.targets.contains(target) && !incoming.contains(d.path) { incoming.push(d.path.clone()) }
+            }
+        }
+        .Outgoing(l) => {
+            let target = v.links().resolve_wikilink(nosk.links.parse_link_target(l).target, from) ?? ""
+            let list: Vec<str> = []
+            for d in v.docs() {
+                if d.path == target {
+                    for t in d.targets { if !t.is_empty() { list.push(t.clone()) } }
+                }
+            }
+            outgoing.push(list)
+        }
+        .Not(xs) => link_sets(mut v, xs[0], from, mut incoming, mut outgoing)
+        .And(xs) => for x in xs { link_sets(mut v, x, from, mut incoming, mut outgoing) }
+        .Or(xs) => for x in xs { link_sets(mut v, x, from, mut incoming, mut outgoing) }
+        _ => {}
+    }
+}
+
+/// `key:: value` fields: at the start of a line, or `[key:: value]` / `(key:: value)` in text.
+pub fn inline_fields(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in body.split("\n") {
+        let line = raw.trim().clone()
+        // [key:: value] and (key:: value), any number of them in a line.
+        let found = false
+        let from: u64 = 0
+        loop {
+            let sep = line.find_from("::", from) catch { NotFound => break }
+            from = sep + 2
+            let o = sep
+            while o > 0 && line.byte(o - 1) != '[' && line.byte(o - 1) != '(' && line.byte(o - 1) != ']' && line.byte(o - 1) != ')' { o -= 1 }
+            if o == 0 || (line.byte(o - 1) != '[' && line.byte(o - 1) != '(') { continue }
+            let close: u8 = if line.byte(o - 1) == '[' { ']' } else { ')' }
+            let end = std.bytes.find_byte(line, sep, line.len(), close)
+            let key = line[o..sep].trim().clone()
+            if end < line.len() && valid_key(key) {
+                out.push((norm_key(key), line[sep + 2..end].trim().clone()))
+                found = true
+                from = end + 1
+            }
+        }
+        if found { continue }
+        // key:: value as a whole line (a list item's dash allowed).
+        let sep = line.find("::") catch { NotFound => continue }
+        let head = line[..sep].clone()
+        let dashless = head.trim_matches("-").clone()
+        let key = dashless.trim().clone()
+        if valid_key(key) { out.push((norm_key(key), line[sep + 2..].trim().clone())) }
+    }
+    out
+}
+
+priv fn valid_key(k: str) -> bool {
+    if k.is_empty() || k.len() > 60 { return false }
+    for c: u32 in k.chars() {
+        if c == '*' || c == '`' || c == '[' || c == ']' || c == '(' || c == ')' || c == '#' || c == ':' { return false }
+    }
+    true
+}
+
+/// Tasks in a note: (1-based line, status character, text).
+pub fn tasks_in(text: str) -> Vec<(u64, str, str)> {
+    let out: Vec<(u64, str, str)> = []
+    let line_no: u64 = 0
+    let fence = false
+    for raw in text.split("\n") {
+        line_no += 1
+        let line = raw.trim_start()
+        if line.starts_with("```") || line.starts_with("~~~") { fence = !fence; continue }
+        if fence { continue }
+        let rest = if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+            line[2..].clone()
+        } else {
+            let k: u64 = 0
+            while k < line.len() && std.text.is_ascii_digit(line.byte(k)) { k += 1 }
+            if k > 0 && k + 1 < line.len() && (line.byte(k) == '.' || line.byte(k) == ')') && line.byte(k + 1) == ' ' { line[k + 2..].clone() } else { continue }
+        }
+        if rest.len() >= 3 && rest.byte(0) == '[' && rest.byte(2) == ']' && (rest.len() == 3 || rest.byte(3) == ' ') {
+            let status = rest[1..2].clone()
+            let body = if rest.len() > 4 { rest[4..].trim_end().clone() } else { "" }
+            out.push((line_no, if status == " " { " " } else { status }, body))
+        }
+    }
+    out
+}
+
+/// Run a query written in `from` (for [[links]] relative to it); `today` is "YYYY-MM-DD".
+pub fn run(mut v: nosk.vault.Vault, source: str, from: str, today: str) -> Answer {
+    let q = match parse(source) {
+        .Ok(q) => q
+        .Err(e) => return Answer { error: e }
+    }
+    v.ready_links()
+    let incoming: Vec<str> = []
+    let outgoing: Vec<Vec<str>> = []
+    link_sets(mut v, q.from, from, mut incoming, mut outgoing)
+    // Who links to whom, for file.inlinks.
+    let inlinks_of: Map<str, Vec<str>> = Map.new()
+    let wants_inlinks = source.contains("inlinks")
+    if wants_inlinks {
+        for d in v.docs() {
+            for t in d.targets {
+                if t.is_empty() { continue }
+                let list = inlinks_of.lookup(t) ?? []
+                if !list.contains(d.path) { list.push(d.path.clone()) }
+                inlinks_of.insert(t.clone(), list)
+            }
+        }
+    }
+    let rows: Vec<Row> = []
+    let docs = v.docs().clone()
+    for d in docs {
+        if !matches(q.from, d, incoming, outgoing, "") { continue }
+        let text = v.text(d.path) ?? ""
+        let split = nosk.note.split_frontmatter(text)
+        let outlinks: Vec<str> = []
+        for t in d.targets { if !t.is_empty() && !outlinks.contains(t) { outlinks.push(t.clone()) } }
+        let base = Row {
+            path: d.path.clone(), name: d.name.clone(), props: split.props, inline: inline_fields(split.body),
+            tags: d.tags.clone(), outlinks, inlinks: inlinks_of.lookup(d.path) ?? [], size: text.len(), today: today.clone(),
+        }
+        if q.kind == "task" {
+            for task in tasks_in(text) {
+                let r = base.clone()
+                r.task = .Some(task.clone())
+                if (q.wheres.all { w => truthy(eval(w, r)) }) { rows.push(r) }
+            }
+        } else if (q.wheres.all { w => truthy(eval(w, base)) }) {
+            rows.push(base)
+        }
+    }
+    if q.sorts.len() > 0 {
+        rows.sort_by { a, b =>
+            let result: std.Ordering = .Equal
+            for i in 0..q.sorts.len() {
+                let x = eval(q.sorts[i], a)
+                let y = eval(q.sorts[i], b)
+                // Missing values go last either way.
+                let c = if x == .Null && y != .Null { std.Ordering.Greater } else if y == .Null && x != .Null { std.Ordering.Less } else {
+                    let c0 = compare(x, y)
+                    if q.descending[i] { c0.reverse() } else { c0 }
+                }
+                if c != .Equal { result = c; break }
+            }
+            result
+        }
+    } else if q.kind != "task" {
+        rows.sort_by { a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    }
+    if q.limit > 0 && rows.len() > q.limit { rows.truncate(q.limit) }
+    let out = Answer { kind: q.kind.clone() }
+    if q.kind == "table" {
+        if !q.without_id { out.headers.push("File") }
+        for n in q.names { out.headers.push(n.clone()) }
+    }
+    for r in rows {
+        let cells: Vec<str> = [r.path.clone()]
+        if r.task is .Some((line, status, text)) {
+            cells.push("$line")
+            cells.push(status.clone())
+            cells.push(text.clone())
+        } else if q.kind == "table" {
+            if !q.without_id { cells.push(link_to(r.path)) }
+            for c in q.columns { cells.push(show(eval(c, r))) }
+        } else {
+            let head = if q.without_id { "" } else { link_to(r.path) }
+            let extra = if q.columns.len() > 0 { show(eval(q.columns[0], r)) } else { "" }
+            cells.push(if head.is_empty() { extra } else if extra.is_empty() { head } else { "$head: $extra" })
+        }
+        out.rows.push(cells)
+    }
+    out
+}

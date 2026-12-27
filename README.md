@@ -43,6 +43,10 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   yet, nosk offers a starter set: research question, experiment, literature note, meeting, weekly
   review. A note made from a template links it (`nosk-template`), so the template's backlinks list
   every note made from it.
+- **Query your notes.** A ` ```dataview ` (or ` ```query `) block is a live table, list or task
+  list built from your notes' properties: `TABLE year, status FROM #paper WHERE status != "read"
+  SORT year DESC`. It's Dataview's language, so the queries already in an Obsidian vault work.
+  Results update as notes change, and ticking a task in the results ticks it in its note.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,
@@ -123,6 +127,26 @@ Settings → papers picks the folder for these notes (next to each PDF by defaul
 PDFs get one by themselves. **Online lookups** (off by default) fill in clean titles, authors and
 abstracts from Crossref or DataCite when a note is written; turning them on sends each paper's
 DOI to that service, and nothing else ever leaves your device.
+
+## Queries
+
+Write a query in a ` ```dataview ` or ` ```query ` block; reading view (`Ctrl+E`) shows the answer.
+
+```
+TABLE year, status, rating AS "★" FROM #paper AND -#archived WHERE year >= 2018 SORT year DESC LIMIT 20
+LIST FROM [[Transformers]]                      notes linking to Transformers
+TASK FROM "Projects" WHERE !completed           open tasks, tickable
+```
+
+- **FROM** `#tag` (nested tags included), `"folder"`, `[[note]]` (notes linking to it),
+  `outgoing([[note]])`, combined with `and`, `or`, `-`.
+- **Fields:** properties, Dataview inline fields (`rating:: 4`, `[mood:: good]`), and `file.name`,
+  `file.path`, `file.folder`, `file.link`, `file.tags`, `file.outlinks`, `file.inlinks`,
+  `file.size`, `file.day`; in TASK queries `text`, `completed`, `status`, `line`.
+- **WHERE / SORT** use `= != < > <= >=`, `and`, `or`, `!`, `+ - * /` and `contains`, `icontains`,
+  `length`, `lower`, `upper`, `default`, `number`, `round`, `join`, `startswith`, `endswith`,
+  `choice`, `date(today)`, `nonnull`.
+- Not supported yet: `GROUP BY`, `FLATTEN`, `CALENDAR`, DataviewJS and inline `= ...` queries.
 
 ## Citations
 

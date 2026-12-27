@@ -168,6 +168,18 @@
 .note-body table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 13px; }
 .note-body th, .note-body td { border: 1px solid var(--bdr-hi); padding: 6px 10px; text-align: left; vertical-align: top; }
 .note-body th { background: var(--surface-2); font-weight: 600; }
+/* ```dataview / ```query results (render.js) */
+.note-body .query { margin: 16px 0; }
+.note-body .query__table { display: table; width: 100%; }
+.note-body .query__count { margin-top: 6px; color: var(--txt-3); font-size: 11px; }
+.note-body .query--empty { color: var(--txt-3); font-size: 13px; padding: 8px 0; }
+.note-body .query--error { color: var(--rose); font-size: 13px; padding: 8px 12px; border: 1px dashed currentColor; }
+.note-body .query__label { font-weight: 700; text-transform: uppercase; font-size: 11px; letter-spacing: 0.06em; margin-right: 6px; }
+.note-body .query__list { margin: 0; }
+.note-body .query__group { margin-bottom: 10px; }
+.note-body .query__tasks { list-style: none; padding-left: 4px; margin: 4px 0 0; }
+.note-body .query__task.is-done { color: var(--txt-3); text-decoration: line-through; }
+.note-body .query__check { margin-right: 6px; cursor: pointer; }
 .note-body img { max-width: 100%; height: auto; cursor: zoom-in; }
 .note-body img.is-missing { display: inline-block; padding: 12px; border: 1px dashed var(--bdr-hi); color: var(--txt-3); font-size: 12px; cursor: default; }
 .note-body mark { background: color-mix(in srgb, var(--amber) 30%, transparent); color: inherit; padding: 0 2px; }

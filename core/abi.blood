@@ -595,6 +595,30 @@ pub fn c_template_starters(mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+/// Run a query (```dataview / ```query). Fields in: [query, the note it's in, today as
+/// YYYY-MM-DD]. Fields out: [kind, error, column count, column names..., then per row its note
+/// path and its cells]. TASK rows have three cells: line, status, text.
+@export("nosk_query")
+pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 3 { return BAD_UTF8 }
+    let f = Fields.new()
+    let r = with_vault(handle) { v =>
+        let ans = nosk.query.run(mut v, a[0], a[1], a[2])
+        f.str(ans.kind)
+        f.str(ans.error)
+        let width: u64 = if ans.kind == "task" { 3 } else if ans.kind == "list" { 1 } else { ans.headers.len() }
+        f.u64(width)
+        for h in ans.headers { f.str(h) }
+        for row in ans.rows {
+            for cell in row { f.str(cell) }
+        }
+        0
+    }
+    if r < 0 { return r }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- graph layout
 
 /// Little-endian u32s.

@@ -5,7 +5,7 @@ import { SidebarLayout } from '../sidebar-layout.js';
 import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
-import { applyTemplate, dailyPath, detectDaily } from './daily.js';
+import { applyTemplate, dailyPath, detectDaily, formatDate } from './daily.js';
 import { showDesktopModeHint } from './desktop-mode.js';
 import { NoteEditor, toggleTaskLine } from './editor.js';
 import {
@@ -32,7 +32,7 @@ import {
     templatesSettings,
 } from './templates.js';
 import { PaperLibrary } from './papers.js';
-import { hydrate, noteHref, noteTags, renderNote, useCitations } from './render.js';
+import { hasQuery, hydrate, noteHref, noteTags, renderNote, useCitations, useQueries } from './render.js';
 import { VaultSearch } from './search.js';
 import { VaultStore } from './store.js';
 import { VaultSync, kindOf, mimeOf } from './sync.js';
@@ -747,6 +747,10 @@ class VaultApp {
             citeAt: (src) => this.search.vault.citeAt(src),
             refs: (body) => this.search.vault.citeRefs(body),
         });
+        // ```dataview / ```query blocks run in the core too.
+        useQueries((source, from) =>
+            this.search.vault.query(source, { from, today: formatDate(new Date(), 'YYYY-MM-DD') }),
+        );
         this.papers?.stop();
         this.papers = new PaperLibrary({
             sync: this.sync,
@@ -784,6 +788,12 @@ class VaultApp {
         // "⌘" is for Macs; everywhere else the hint says Ctrl.
         this.markShortcuts(document);
         this.bound = true;
+        // A task in a query's results is ticked in the note it's in.
+        document.addEventListener('change', (event) => {
+            const box = event.target;
+            if (!(box instanceof HTMLInputElement) || !box.classList.contains('query__check')) return;
+            this.toggleQueryTask(box.dataset.taskPath, Number(box.dataset.taskLine), box.checked);
+        });
         this.tree = new VaultTree({
             list: $('tree'),
             filterInput: $('tree-filter'),
@@ -909,9 +919,14 @@ class VaultApp {
         }
         // An open PDF redraws its highlights when its sidecar note changed.
         this.pdf?.onVaultChanged(touched);
-        // Re-render what's on screen if it changed, or if the first download just finished.
-        if (route.name !== 'note' || touched.has(route.path) || !this.current?.sha)
+        // Re-render what's on screen if it changed, or if the first download just finished; a
+        // note with a query re-renders on any change (its results may have moved).
+        if (route.name !== 'note' || touched.has(route.path) || !this.current?.sha || this.showingQuery) {
+            // A note being read stays in reading view when it's drawn again.
+            if (route.name === 'note' && this.current?.path === route.path && this.current.kind === 'note')
+                this.readNext = route.path;
             await this.route({ keepScroll: true });
+        }
     }
 
     /** A local edit was saved: refresh the tree only when the set of edited files changed. */
@@ -1622,8 +1637,9 @@ class VaultApp {
                 article.append(el('pre', { className: 'file-source' }, el('code', {}, text)));
                 return;
             }
-            // Citations need the core's vault current (it knows every note's citekey).
-            if (text.includes('@')) {
+            // Citations and queries need the core's vault current.
+            this.showingQuery = hasQuery(text);
+            if (text.includes('@') || this.showingQuery) {
                 await this.search.load();
                 if (seq !== this.renderSeq) return;
             }
@@ -2266,6 +2282,24 @@ class VaultApp {
             this.editNext = path;
             this.route();
         }
+    }
+
+    /** Tick or untick the task on `line` (1-based) of `path`, if that line is still a task. */
+    async toggleQueryTask(path, line, done) {
+        const text = await this.sync.text(path);
+        const lines = (text ?? '').split('\n');
+        const current = lines[line - 1];
+        const task = current?.match(/^(\s*(?:[-*+]|\d+[.)])\s+\[)(.)(\].*)$/);
+        if (!task) {
+            toast(`That task moved in ${displayName(path)}; showing it again.`, { type: 'info' });
+            await this.route({ keepScroll: true });
+            return;
+        }
+        lines[line - 1] = `${task[1]}${done ? 'x' : ' '}${task[3]}`;
+        await this.sync.saveLocal(path, lines.join('\n'));
+        this.search.invalidate();
+        if (this.current?.kind === 'note') this.readNext = this.current.path;
+        await this.route({ keepScroll: true });
     }
 
     /** The citekey of a PDF's literature note, or ''. */

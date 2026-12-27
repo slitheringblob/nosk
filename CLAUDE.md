@@ -104,6 +104,11 @@ cd frontend && npm run vendor                                             # refr
   (`daily.apply_template`) and merges frontmatter (`templateNote`, `templateInsert`); a note made
   from a template gets `nosk-template: "[[path]]"`. Wikilinks in properties count as links
   (`vault.blood` `links_of`), so backlinks and the graph see them.
+- **Queries** (core `query.blood`): Dataview's language (TABLE/LIST/TASK, FROM, WHERE, SORT,
+  LIMIT). `render.js` renders ```dataview/```query blocks through `useQueries()` (set in
+  `app.js`); cells are markdown, rendered inline. A note with a query re-renders on any vault
+  change (`showingQuery`), keeping reading view; ticking a TASK result rewrites that line of
+  its note (`toggleQueryTask`, which re-checks the line first).
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

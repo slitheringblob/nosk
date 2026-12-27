@@ -90,6 +90,59 @@ export function useCitations(source) {
     citations = source;
 }
 
+/**
+ * How ```dataview / ```query blocks run: (source, fromPath) => { kind, error, headers, rows }
+ * over the core vault (the app sets it), or null to show them as code.
+ */
+let queries = null;
+export function useQueries(run) {
+    queries = run;
+}
+
+/** True when a note has a query block (it then needs the core vault, and re-renders on changes). */
+export const hasQuery = (text) => /^\s*(```|~~~)\s*(dataview|query)\b/im.test(String(text || ''));
+
+/** A query block's answer as HTML. Cells are markdown (links, tags), rendered inline. */
+function queryHTML(source) {
+    let answer;
+    try {
+        answer = queries(source, context.path);
+    } catch (error) {
+        answer = { error: error.message };
+    }
+    if (answer.error)
+        return `<div class="query query--error"><span class="query__label">query</span> ${escapeHTML(answer.error)}</div>`;
+    const inline = (md) => markedInstance().parseInline(String(md || ''));
+    const count = answer.rows.length;
+    const footer = `<div class="query__count">${count} result${count === 1 ? '' : 's'}</div>`;
+    if (!count) return `<div class="query query--empty">No results</div>`;
+    if (answer.kind === 'table') {
+        const head = answer.headers.map((h) => `<th>${escapeHTML(h)}</th>`).join('');
+        const body = answer.rows
+            .map((row) => `<tr>${row.cells.map((cell) => `<td>${inline(cell)}</td>`).join('')}</tr>`)
+            .join('');
+        return `<div class="query"><table class="query__table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>${footer}</div>`;
+    }
+    if (answer.kind === 'list')
+        return `<div class="query"><ul class="query__list">${answer.rows.map((row) => `<li>${inline(row.cells[0])}</li>`).join('')}</ul>${footer}</div>`;
+    // TASK: grouped by note; ticking one changes it in its note.
+    const groups = new Map();
+    for (const row of answer.rows) {
+        if (!groups.has(row.path)) groups.set(row.path, []);
+        groups.get(row.path).push(row);
+    }
+    const parts = [...groups].map(([path, rows]) => {
+        const items = rows
+            .map(({ cells: [line, status, text] }) => {
+                const done = status !== ' ';
+                return `<li class="query__task${done ? ' is-done' : ''}"><input type="checkbox" class="query__check" data-task-path="${escapeHTML(path)}" data-task-line="${escapeHTML(line)}"${done ? ' checked' : ''}> ${inline(text)}</li>`;
+            })
+            .join('');
+        return `<div class="query__group"><a class="wikilink" href="${escapeHTML(noteHref(path))}">${escapeHTML(displayName(path))}</a><ul class="query__tasks">${items}</ul></div>`;
+    });
+    return `<div class="query">${parts.join('')}${footer}</div>`;
+}
+
 /** The UTF-16 length of the first `bytes` UTF-8 bytes of `text`. */
 function lengthOfBytes(text, bytes) {
     const encoded = new TextEncoder().encode(text);
@@ -318,6 +371,14 @@ const extensions = [
 
 // marked 12 renderers take positional arguments.
 const renderer = {
+    code(code, infostring) {
+        const lang = String(infostring || '')
+            .trim()
+            .split(/\s+/)[0]
+            .toLowerCase();
+        if ((lang === 'dataview' || lang === 'query') && queries) return queryHTML(code);
+        return false;
+    },
     link(href, title, text) {
         const titleAttr = title ? ` title="${escapeHTML(title)}"` : '';
         const resolved = isExternal(href) ? null : context.links?.resolveHref(href, context.path);
