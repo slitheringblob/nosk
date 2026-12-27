@@ -23,6 +23,7 @@ graph of notes is built and laid out, and what paper a PDF is.
 | `query.blood` | Dataview-style queries: lexer, parser, evaluator over properties, inline fields and `file.*`; TABLE, LIST and TASK answers |
 | `data.blood` | CSV/TSV tables (Blood's `csv` package), number detection, ```chart specs, SVG line/bar/scatter charts |
 | `capture.blood` | Web capture: tolerant HTML tokenizer and tree, main-content pick, HTML to markdown, page properties, URL resolution |
+| `editing.blood` | Editor decisions (list continuation, line transforms, link under the caret) and the tree's natural order and filter |
 | `bibtex.blood` | BibTeX in and out: parsing (macros, `#`, months), LaTeX to Unicode, names, import as literature notes (deduped), export |
 | `abi.blood` | The WebAssembly exports `core.js` calls |
 

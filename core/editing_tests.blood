@@ -1,0 +1,62 @@
+namespace nosk.editing_tests
+
+test "Enter continues lists and quotes, and ends them on an empty item" {
+    assert nosk.editing.continuation("- item") == .Insert("\n- ")
+    assert nosk.editing.continuation("\t* nested") == .Insert("\n\t* ")
+    assert nosk.editing.continuation("9. ninth") == .Insert("\n10. ")
+    assert nosk.editing.continuation("3) third") == .Insert("\n4) ")
+    assert nosk.editing.continuation("- [x] done") == .Insert("\n- [ ] ")
+    assert nosk.editing.continuation("> quoted") == .Insert("\n> ")
+    assert nosk.editing.continuation("> > deep") == .Insert("\n> > ")
+    assert nosk.editing.continuation("plain text") == .Plain
+    assert nosk.editing.continuation("-no space") == .Plain
+    assert nosk.editing.continuation("- ") == .Replace("")
+    assert nosk.editing.continuation("\t- [ ] ") == .Replace("- [ ] ")
+    assert nosk.editing.continuation("      - ") == .Replace("  - ")
+    assert nosk.editing.continuation("> ") == .Replace("")
+}
+
+test "lines become tasks, headings and list items, and indent" {
+    assert nosk.editing.toggle_task("- [ ] a") == "- [x] a"
+    assert nosk.editing.toggle_task("- [x] a") == "- [ ] a"
+    assert nosk.editing.toggle_task("- a") == "- [ ] a"
+    assert nosk.editing.toggle_task("  write it") == "  - [ ] write it"
+    assert nosk.editing.map_lines("a\n# b\n### c", "heading") == "# a\n## b\nc"
+    assert nosk.editing.map_lines("- a\nb", "list") == "a\n- b"
+    assert nosk.editing.map_lines("a\n\tb", "indent") == "\ta\n\t\tb"
+    assert nosk.editing.map_lines("\ta\n      b\nc", "outdent") == "a\n  b\nc"
+}
+
+test "the link under the caret" {
+    let line = "see [[Plan#Goals|plan]] and [docs](<my file.md> \"t\") or https://ex.com/a?b=1."
+    assert nosk.editing.link_at(line, 8) == nosk.editing.LinkAt { kind: "wikilink", target: "Plan#Goals|plan" }
+    assert nosk.editing.link_at(line, 30) == nosk.editing.LinkAt { kind: "href", target: "my file.md" }
+    assert nosk.editing.link_at(line, 70) == nosk.editing.LinkAt { kind: "href", target: "https://ex.com/a?b=1" }
+    assert nosk.editing.link_at(line, 1) == nosk.editing.LinkAt {}
+    assert nosk.editing.link_at("![[img.png]]", 0) == nosk.editing.LinkAt { kind: "wikilink", target: "img.png" }
+    assert nosk.editing.link_at("[[[a]]", 3) == nosk.editing.LinkAt { kind: "wikilink", target: "a" }
+}
+
+test "paths sort like a person reads them" {
+    assert nosk.editing.natural_cmp("idea 2", "idea 10") is .Less
+    assert nosk.editing.natural_cmp("Apple", "apple") != .Equal
+    assert nosk.editing.natural_cmp("apple", "Banana") is .Less
+    assert nosk.editing.natural_cmp("école", "ecole z") is .Less
+    assert nosk.editing.natural_cmp("v007", "v8") is .Less
+}
+
+test "the tree's order: folders first, then files, each sorted" {
+    let paths: Vec<str> = ["Home.md", "Projects/Plan.md", "Projects/Ideas/idea 10.md", "Projects/Ideas/idea 2.md", "Projects/diagram.png", "Archive/old.md"]
+    let order = nosk.editing.tree_order(paths)
+    let got: Vec<str> = []
+    for i in order { got.push(paths[i].clone()) }
+    assert got == ["Archive/old.md", "Projects/Ideas/idea 2.md", "Projects/Ideas/idea 10.md", "Projects/diagram.png", "Projects/Plan.md", "Home.md"]
+}
+
+test "the tree's filter ranks name starts, then names, then paths" {
+    let paths: Vec<str> = ["Projects/Plan.md", "Planning/Notes.md", "Old plan.md", "Home.md"]
+    let got: Vec<str> = []
+    for i in nosk.editing.tree_filter(paths, "plan", 10) { got.push(paths[i].clone()) }
+    assert got == ["Projects/Plan.md", "Old plan.md", "Planning/Notes.md"]
+    assert nosk.editing.tree_filter(paths, "plan", 1).len() == 1
+}

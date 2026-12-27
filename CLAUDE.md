@@ -76,7 +76,10 @@ cd frontend && npm run vendor                                             # refr
   (`highlight.js`). The two must lay out identically: any CSS that affects glyph positions goes
   on both selectors, and the highlighter may only wrap text in `<span>`s (colour/weight/style),
   never add or drop characters (tested in `writing.test.js`). Typing helpers use `beforeinput`
-  so they work with phone keyboards; edits go through `replace()` to keep undo.
+  so they work with phone keyboards; edits go through `replace()` to keep undo. The text
+  decisions (list continuation, task/heading/list/indent transforms, the link under the caret)
+  are core `editing.blood`; caret offsets cross as UTF-8 bytes (`linkAtLine`). The tree's order
+  and filter are core too (`treeOrder`, `treeFilter`): `VaultTree` keeps the order it gets.
 - **New notes** are created at once as `Untitled.md` and held out of pushes (`sync.hold`) until
   they get a name or text (`app.keepDraft`); left empty, they're deleted (`app.discardDraft`).
   Notes open in editing view; only focus the editor on a fine pointer or an explicit "write"

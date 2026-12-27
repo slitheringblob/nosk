@@ -3,12 +3,12 @@
 // dragged onto a folder (or onto a file, meaning its folder, or empty space, meaning the root);
 // `onMove(item, folder)` and `onMenu(item, row)` get { path } for a file or { folder }.
 import { el } from '../utils.js';
+import { treeFilter, treeOrder } from './core.js';
 import { isExcalidrawPath } from './excalidraw.js';
 import { displayName } from './links.js';
 import { noteHref } from './render.js';
 
 const OPEN_KEY = 'nosk.vault.open';
-const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 const KIND_ICONS = { note: '•', image: '▣', pdf: '▤', text: '≡', config: '⚙', file: '◇' };
 export function buildTree(files) {
@@ -154,7 +154,10 @@ export class VaultTree {
     }
 
     setFiles(files) {
-        this.files = files.filter((f) => f.kind !== 'config');
+        const shown = files.filter((f) => f.kind !== 'config');
+        // The core sorts (folders first, numbers by value); the tree keeps that order.
+        this.files = treeOrder(shown.map((f) => f.path)).map((i) => shown[i]);
+        this.paths = this.files.map((f) => f.path);
         this.root = buildTree(this.files);
         this.render();
     }
@@ -229,7 +232,7 @@ export class VaultTree {
 
     folderRows(node, depth) {
         const rows = [];
-        const folders = [...node.folders.values()].sort((a, b) => collator.compare(a.name, b.name));
+        const folders = [...node.folders.values()];
         for (const folder of folders) {
             const open = this.open.has(folder.path);
             const button = el(
@@ -251,8 +254,7 @@ export class VaultTree {
             rows.push(button);
             if (open) rows.push(...this.folderRows(folder, depth + 1));
         }
-        const files = [...node.files].sort((a, b) => collator.compare(displayName(a.path), displayName(b.path)));
-        rows.push(...files.map((file) => this.fileRow(file, depth)));
+        rows.push(...node.files.map((file) => this.fileRow(file, depth)));
         return rows;
     }
 
@@ -267,19 +269,10 @@ export class VaultTree {
             this.list.replaceChildren(...this.folderRows(this.root, 0));
             return;
         }
-        const matches = this.files
-            .map((file) => {
-                const name = displayName(file.path).toLowerCase();
-                const at = name.indexOf(query);
-                const inPath = file.path.toLowerCase().includes(query);
-                return { file, score: at === 0 ? 0 : at > 0 ? 1 : inPath ? 2 : -1 };
-            })
-            .filter((m) => m.score >= 0)
-            .sort((a, b) => a.score - b.score || collator.compare(a.file.path, b.file.path))
-            .slice(0, 200);
+        const matches = treeFilter(this.paths, query, 200).map((i) => this.files[i]);
         this.list.replaceChildren(
             ...(matches.length
-                ? matches.map((m) => this.fileRow(m.file, 0, { showFolder: true }))
+                ? matches.map((file) => this.fileRow(file, 0, { showFolder: true }))
                 : [el('div', { className: 'nav-empty' }, 'No matches')]),
         );
     }

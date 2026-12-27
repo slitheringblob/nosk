@@ -1,0 +1,380 @@
+namespace nosk.editing
+
+// The editor's text decisions and the file tree's order: what Enter continues, how a line
+// becomes a task, heading or list item, the link under the caret, and how paths sort and filter
+// (numbers by value, case and common accents ignored). The editor and tree only apply them.
+
+// ---------------------------------------------------------------- list items
+
+priv struct Item {
+    indent: str
+    /// "- ", "* ", "+ ", "3. " or "3) " with all its trailing whitespace.
+    marker: str
+    /// "[ ] ", "[x] " (with trailing whitespace), or "".
+    task: str
+    rest: str
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// `line` as a list item: indent, marker, optional task box, the rest.
+priv fn item_of(line: str) -> Option<Item> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_space(line.byte(i)) { i += 1 }
+    let indent = line[..i].clone()
+    let m = i
+    if i < n && (line.byte(i) == '-' || line.byte(i) == '*' || line.byte(i) == '+') {
+        i += 1
+    } else {
+        while i < n && std.text.is_ascii_digit(line.byte(i)) { i += 1 }
+        if i == m || i >= n || (line.byte(i) != '.' && line.byte(i) != ')') { return .None }
+        i += 1
+    }
+    // At least one space after the marker.
+    if i >= n || !is_space(line.byte(i)) { return .None }
+    while i < n && is_space(line.byte(i)) { i += 1 }
+    let marker = line[m..i].clone()
+    let task = ""
+    // "[c]" then at least one space: a task box.
+    if i + 3 < n && line.byte(i) == '[' && line.byte(i + 1) != ']' && line.byte(i + 2) == ']' && is_space(line.byte(i + 3)) {
+        let j = i + 3
+        while j < n && is_space(line.byte(j)) { j += 1 }
+        task = line[i..j].clone()
+        i = j
+    }
+    .Some(Item { indent, marker, task, rest: line[i..].clone() })
+}
+
+/// What Enter does at the end of a line.
+@derive(Eq, Show)
+pub enum Continue {
+    /// A plain newline.
+    Plain
+    /// Insert this text (a newline and the next item's marker).
+    Insert(str)
+    /// Replace the whole line with this (an empty item ends the list or moves up a level).
+    Replace(str)
+}
+
+pub fn continuation(line: str) -> Continue {
+    if item_of(line) is .Some(it) {
+        let box = if it.task.is_empty() { "" } else { "[ ] " }
+        if it.rest.trim().is_empty() {
+            if it.indent.is_empty() { return .Replace("") }
+            return .Replace("${drop_one_level(it.indent)}${it.marker}$box")
+        }
+        return .Insert("\n${it.indent}${next_marker(it.marker)}$box")
+    }
+    // A quote: "> ", "> > ", with optional indent.
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_space(line.byte(i)) { i += 1 }
+    if i < n && line.byte(i) == '>' {
+        while i < n && line.byte(i) == '>' {
+            i += 1
+            if i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        }
+        let prefix = line[..i].clone()
+        return if line[i..].trim().is_empty() { .Replace("") } else { .Insert("\n$prefix") }
+    }
+    .Plain
+}
+
+/// An indent one level shallower: a trailing tab, or up to four trailing spaces, removed.
+priv fn drop_one_level(indent: str) -> str {
+    let n = indent.len()
+    if n > 0 && indent.byte(n - 1) == '\t' { return indent[..n - 1].clone() }
+    let k = n
+    while k > 0 && n - k < 4 && indent.byte(k - 1) == ' ' { k -= 1 }
+    indent[..k].clone()
+}
+
+/// "3. " → "4. "; bullets stay as they are.
+priv fn next_marker(marker: str) -> str {
+    let d: u64 = 0
+    while d < marker.len() && std.text.is_ascii_digit(marker.byte(d)) { d += 1 }
+    if d == 0 { return marker.clone() }
+    let n = std.num.parse_u64(marker[..d]) ?? 0
+    "${n + 1}${marker[d..]}"
+}
+
+// ---------------------------------------------------------------- line transforms
+
+/// "- [ ] " → "- [x] " → "- [ ] "; a list item gets a box; a plain line becomes a task.
+pub fn toggle_task(line: str) -> str {
+    if item_of(line) is .Some(it) {
+        if it.task.is_empty() { return "${it.indent}${it.marker}[ ] ${it.rest}" }
+        let next = if it.task.starts_with("[ ]") { "[x] " } else { "[ ] " }
+        return "${it.indent}${it.marker}$next${it.rest}"
+    }
+    let i: u64 = 0
+    while i < line.len() && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+    "${line[..i]}- [ ] ${line[i..]}"
+}
+
+/// "# a" → "## a" → "### a" → "a" → "# a".
+priv fn cycle_heading(line: str) -> str {
+    let h: u64 = 0
+    while h < line.len() && h < 7 && line.byte(h) == '#' { h += 1 }
+    let spaced = h >= 1 && h <= 6 && h < line.len() && std.text.is_ascii_space(line.byte(h))
+    if !spaced { return "# $line" }
+    let j = h
+    while j < line.len() && std.text.is_ascii_space(line.byte(j)) { j += 1 }
+    let text = line[j..].clone()
+    if h >= 3 { text } else { "${line[..h]}# $text" }
+}
+
+/// A bullet removed, or added.
+priv fn toggle_list(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && std.text.is_ascii_space(line.byte(i)) { i += 1 }
+    let b = if i < line.len() { line.byte(i) } else { 0 }
+    if (b == '-' || b == '*' || b == '+') && i + 1 < line.len() && std.text.is_ascii_space(line.byte(i + 1)) {
+        let j = i + 1
+        while j < line.len() && std.text.is_ascii_space(line.byte(j)) { j += 1 }
+        return "${line[..i]}${line[j..]}"
+    }
+    "${line[..i]}- ${line[i..]}"
+}
+
+priv fn outdent(line: str) -> str {
+    if line.starts_with("\t") { return line[1..].clone() }
+    let k: u64 = 0
+    while k < line.len() && k < 4 && line.byte(k) == ' ' { k += 1 }
+    line[k..].clone()
+}
+
+/// Apply a transform to every line of `block`: "task", "heading", "list", "indent", "outdent".
+pub fn map_lines(block: str, op: str) -> str {
+    let out: Vec<str> = []
+    for line in block.split("\n") {
+        out.push(match op {
+            "task" => toggle_task(line)
+            "heading" => cycle_heading(line)
+            "list" => toggle_list(line)
+            "indent" => "\t$line"
+            "outdent" => outdent(line)
+            _ => line.clone()
+        })
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------- the link under the caret
+
+/// The link under byte offset `at` of `line`: kind "wikilink" or "href" and its target, or
+/// kind "" when there's none. Wikilinks win, then markdown links, then bare URLs.
+@derive(Eq, Show)
+pub struct LinkAt {
+    pub kind: str = ""
+    pub target: str = ""
+}
+
+pub fn link_at(line: str, at: u64) -> LinkAt {
+    // [[target]] or ![[target]]
+    let i: u64 = 0
+    while i < line.len() {
+        let start = i
+        let j = if line.byte(i) == '!' { i + 1 } else { i }
+        if line[j..].starts_with("[[") {
+            let k = j + 2
+            while k < line.len() && line.byte(k) != '[' && line.byte(k) != ']' && line.byte(k) != '\n' { k += 1 }
+            if k > j + 2 && line[k..].starts_with("]]") {
+                let end = k + 2
+                if at >= start && at <= end { return LinkAt { kind: "wikilink", target: line[j + 2..k].clone() } }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    // [text](target "title") or ![alt](<target>)
+    i = 0
+    while i < line.len() {
+        let start = i
+        let j = if line.byte(i) == '!' { i + 1 } else { i }
+        if j < line.len() && line.byte(j) == '[' {
+            let close = j + 1
+            while close < line.len() && line.byte(close) != ']' && line.byte(close) != '\n' { close += 1 }
+            if close + 1 < line.len() && line.byte(close) == ']' && line.byte(close + 1) == '(' {
+                let p = close + 2
+                let target = ""
+                let ok = true
+                if p < line.len() && line.byte(p) == '<' {
+                    let q = p + 1
+                    while q < line.len() && line.byte(q) != '>' && line.byte(q) != '\n' { q += 1 }
+                    if q < line.len() && line.byte(q) == '>' { target = line[p + 1..q].clone(); p = q + 1 } else { ok = false }
+                } else {
+                    let q = p
+                    while q < line.len() && line.byte(q) != ')' && !std.text.is_ascii_space(line.byte(q)) { q += 1 }
+                    target = line[p..q].clone()
+                    p = q
+                }
+                // An optional "title".
+                if ok && p < line.len() && std.text.is_ascii_space(line.byte(p)) {
+                    let q = p
+                    while q < line.len() && std.text.is_ascii_space(line.byte(q)) { q += 1 }
+                    if q < line.len() && line.byte(q) == '"' {
+                        let r = q + 1
+                        while r < line.len() && line.byte(r) != '"' && line.byte(r) != '\n' { r += 1 }
+                        if r < line.len() { p = r + 1 } else { ok = false }
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok && p < line.len() && line.byte(p) == ')' {
+                    let end = p + 1
+                    if at >= start && at <= end { return LinkAt { kind: "href", target } }
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    // A bare http(s) URL, without trailing punctuation.
+    i = 0
+    while i < line.len() {
+        let scheme: u64 = if line[i..].starts_with("https://") { 8 } else if line[i..].starts_with("http://") { 7 } else { 0 }
+        if scheme == 0 { i += 1; continue }
+        let k = i + scheme
+        while k < line.len() && !url_stop(line.byte(k)) { k += 1 }
+        while k > i + scheme && url_trailing(line.byte(k - 1)) { k -= 1 }
+        if k == i + scheme { i += 1; continue }
+        if at >= i && at <= k { return LinkAt { kind: "href", target: line[i..k].clone() } }
+        i = k
+    }
+    LinkAt {}
+}
+
+priv fn url_stop(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == '<' || b == '>' || b == '(' || b == ')' || b == '[' || b == ']'
+}
+
+priv fn url_trailing(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '\'' || b == '"' || b == '*' || b == '_' || b == '~'
+}
+
+// ---------------------------------------------------------------- sorting and filtering paths
+
+/// A letter without its accent, for sorting ("é" → "e"); other characters as they are.
+priv fn fold(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 0xC0 || c > 0x17F { return c }
+    let groups: [str; 12] = ["aàáâãäåāăą", "cçćĉċč", "eèéêëēĕėęě", "iìíîïĩīĭįı", "nñńņňŉ", "oòóôõöøōŏő", "uùúûüũūŭůűų", "yýÿŷ", "dďđ", "gĝğġģ", "sśŝşš", "zźżž"]
+    let lower = std.text.lower(std.text.from_scalar(c))
+    for g in groups {
+        if g.contains(lower) { return g.byte(0).to_u32() }
+    }
+    for ch: u32 in lower.chars() { return ch }
+    c
+}
+
+/// Compare like a person reads: case and accents ignored, digit runs by value ("2" < "10");
+/// exact ties fall back to the raw text so the order is stable.
+pub fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let x: Vec<u32> = []
+    let y: Vec<u32> = []
+    for c: u32 in a.chars() { x.push(fold(c)) }
+    for c: u32 in b.chars() { y.push(fold(c)) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        let cx = x[i]
+        let cy = y[j]
+        if is_digit(cx) && is_digit(cy) {
+            // Compare the digit runs by value: skip leading zeros, then length, then digits.
+            let si = i
+            let sj = j
+            while i < x.len() && is_digit(x[i]) { i += 1 }
+            while j < y.len() && is_digit(y[j]) { j += 1 }
+            let zi = si
+            while zi + 1 < i && x[zi] == '0' { zi += 1 }
+            let zj = sj
+            while zj + 1 < j && y[zj] == '0' { zj += 1 }
+            let li = i - zi
+            let lj = j - zj
+            if li != lj { return if li < lj { std.Ordering.Less } else { std.Ordering.Greater } }
+            for k in 0..li {
+                if x[zi + k] != y[zj + k] { return if x[zi + k] < y[zj + k] { std.Ordering.Less } else { std.Ordering.Greater } }
+            }
+            continue
+        }
+        if cx != cy { return if cx < cy { std.Ordering.Less } else { std.Ordering.Greater } }
+        i += 1
+        j += 1
+    }
+    let rx = x.len() - i
+    let ry = y.len() - j
+    if rx != ry { return if rx < ry { std.Ordering.Less } else { std.Ordering.Greater } }
+    a.cmp(b)
+}
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// A path's name as the tree shows it: the last part, without ".md".
+priv fn shown_name(path: str) -> str {
+    let slash = path.rfind("/") ?? path.len()
+    let name = if slash < path.len() { path[slash + 1..].clone() } else { path.clone() }
+    if std.text.lower(name).ends_with(".md") { name[..name.len() - 3].clone() } else { name }
+}
+
+priv struct TreeNode {
+    name: str
+    folders: Vec<u64> = []
+    files: Vec<u64> = []
+}
+
+/// The order the tree shows `paths` in: depth first, each folder's subfolders (by name) before
+/// its files (by shown name). Returns indices into `paths`.
+pub fn tree_order(paths: Vec<str>) -> Vec<u64> {
+    let nodes: Vec<TreeNode> = [TreeNode { name: "" }]
+    for p in 0..paths.len() {
+        let parts = paths[p].split("/")
+        let at: u64 = 0
+        for k in 0..parts.len() - 1 {
+            let found = nodes.len()
+            for f in nodes[at].folders.clone() {
+                if nodes[f].name == parts[k] { found = f; break }
+            }
+            if found == nodes.len() {
+                nodes.push(TreeNode { name: parts[k].clone() })
+                nodes[at].folders.push(found)
+            }
+            at = found
+        }
+        nodes[at].files.push(p)
+    }
+    let out: Vec<u64> = []
+    walk(nodes, 0, paths, mut out)
+    out
+}
+
+priv fn walk(nodes: Vec<TreeNode>, at: u64, paths: Vec<str>, mut out: Vec<u64>) {
+    let folders = nodes[at].folders.clone()
+    folders.sort_by { a, b => natural_cmp(nodes[a].name, nodes[b].name) }
+    for f in folders { walk(nodes, f, paths, mut out) }
+    let files = nodes[at].files.clone()
+    files.sort_by { a, b => natural_cmp(shown_name(paths[a]), shown_name(paths[b])) }
+    for f in files { out.push(f) }
+}
+
+/// The tree's filter: paths whose name starts with `query`, then names containing it, then
+/// paths containing it; each group in natural order; at most `limit`. Returns indices.
+pub fn tree_filter(paths: Vec<str>, query: str, limit: u64) -> Vec<u64> {
+    let q = std.text.lower(query.trim())
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..paths.len() {
+        let name = std.text.lower(shown_name(paths[i]))
+        let score: u64 = if name.starts_with(q) { 0 } else if name.contains(q) { 1 } else if std.text.lower(paths[i]).contains(q) { 2 } else { 9 }
+        if score < 9 { ranked.push((score, i)) }
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { natural_cmp(paths[a.1], paths[b.1]) } }
+    let out: Vec<u64> = []
+    for r in ranked {
+        if out.len() >= limit { break }
+        out.push(r.1)
+    }
+    out
+}

@@ -500,6 +500,31 @@ export function templateStarters() {
     return out;
 }
 
+const utf8 = new TextEncoder();
+
+/** What Enter does at the end of `line`: { insert }, { replace }, or null for a plain newline. */
+export function continuation(line) {
+    const [kind = '', text = ''] = core.fields('nosk_continuation', [], [line]);
+    return kind ? { [kind]: text } : null;
+}
+
+/** A line transform over every line of `block`: 'task', 'heading', 'list', 'indent', 'outdent'. */
+export const mapLines = (block, op) => core.fields('nosk_map_lines', [], [writeFields([block, op])])[0] ?? block;
+
+/** The link under UTF-16 offset `at` of `line`: { wikilink } or { href }, or null. */
+export function linkAtLine(line, at) {
+    const bytes = utf8.encode(line.slice(0, at)).length;
+    const [kind = '', target = ''] = core.fields('nosk_link_at', [], [line], [bytes]);
+    return kind ? { [kind]: target } : null;
+}
+
+/** Indices of `paths` in the tree's order: folders first, each level sorted naturally. */
+export const treeOrder = (paths) => core.fields('nosk_tree_order', [], [writeFields(paths)]).map(Number);
+
+/** Indices of `paths` matching the tree's filter, best first, at most `limit`. */
+export const treeFilter = (paths, query, limit = 200) =>
+    core.fields('nosk_tree_filter', [], [writeFields([query, ...paths])], [limit]).map(Number);
+
 /** A web page as a note: { title, fileName, text, words }. */
 export function capturePage(html, url, today) {
     const [title = '', fileName = '', text = '', words = '0'] = core.fields(

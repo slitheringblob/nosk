@@ -619,6 +619,64 @@ pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- editor and tree
+
+/// What Enter does at the end of `line`: [kind ("", "insert" or "replace"), text].
+@export("nosk_continuation")
+pub fn c_continuation(line: [u8], mut out: [u8]) -> i64 {
+    let .Some(l) = text(line) else { return BAD_UTF8 }
+    let f = Fields.new()
+    match nosk.editing.continuation(l) {
+        .Plain => { f.str(""); f.str("") }
+        .Insert(t) => { f.str("insert"); f.str(t) }
+        .Replace(t) => { f.str("replace"); f.str(t) }
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// A line transform over a block of lines. Fields in: [block, op]. Fields out: [block].
+@export("nosk_map_lines")
+pub fn c_map_lines(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 2 { return BAD_UTF8 }
+    let f = Fields.new()
+    f.str(nosk.editing.map_lines(a[0], a[1]))
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The link under byte `at` of `line`: [kind ("", "wikilink" or "href"), target].
+@export("nosk_link_at")
+pub fn c_link_at(line: [u8], at: u32, mut out: [u8]) -> i64 {
+    let .Some(l) = text(line) else { return BAD_UTF8 }
+    let link = nosk.editing.link_at(l, at.to_u64())
+    let f = Fields.new()
+    f.str(link.kind)
+    f.str(link.target)
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The tree's order of the given paths (fields in): one index per field out.
+@export("nosk_tree_order")
+pub fn c_tree_order(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(paths) = read_fields(blob) else { return BAD_UTF8 }
+    let f = Fields.new()
+    for i in nosk.editing.tree_order(paths) { f.u64(i) }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The tree's filter. Fields in: [query, paths...]. Fields out: matching indices, best first.
+@export("nosk_tree_filter")
+pub fn c_tree_filter(blob: [u8], limit: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.is_empty() { return BAD_UTF8 }
+    let query = a[0].clone()
+    let paths: Vec<str> = []
+    for i in 1..a.len() { paths.push(a[i].clone()) }
+    let f = Fields.new()
+    for i in nosk.editing.tree_filter(paths, query, limit.to_u64()) { f.u64(i) }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- web capture
 
 /// A web page as a note. Fields in: [html, url, today]. Fields out: [title, file name, note

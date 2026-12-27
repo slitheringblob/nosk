@@ -7,10 +7,9 @@
 // (highlight.js). Both must lay text out identically, so they share every metric in CSS
 // (.note-editor, .note-editor-highlight) and the highlighter only adds spans.
 import { debounce, el, modKey } from '../utils.js';
+import { continuation, linkAtLine, mapLines } from './core.js';
 import { highlightMarkdown } from './highlight.js';
 
-const LIST_ITEM = /^(\s*)((?:[-*+]|\d+[.)])\s+)(\[[^\]]\]\s+)?(.*)$/;
-const QUOTE = /^(\s*(?:>\s?)+)(.*)$/;
 const URL_ONLY = /^https?:\/\/\S+$/;
 // Typed openers that get their closer, when the caret is before space or punctuation.
 const PAIRS = { '(': ')', '[': ']', '{': '}' };
@@ -33,54 +32,18 @@ const HIGHLIGHT_LIMIT = 200_000;
 export function linkAt(text, index) {
     const start = text.lastIndexOf('\n', index - 1) + 1;
     const newline = text.indexOf('\n', index);
-    const line = text.slice(start, newline < 0 ? text.length : newline);
-    const at = index - start;
-    const patterns = [
-        [/!?\[\[([^[\]\n]+?)\]\]/g, (m) => ({ wikilink: m[1] })],
-        [/!?\[[^\]\n]*\]\((<[^>\n]*>|[^)\s]*)(?:\s+"[^"\n]*")?\)/g, (m) => ({ href: m[1].replace(/^<|>$/g, '') })],
-        [/https?:\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"*_~]/g, (m) => ({ href: m[0] })],
-    ];
-    for (const [regex, make] of patterns) {
-        for (const match of line.matchAll(regex)) {
-            if (at >= match.index && at <= match.index + match[0].length) return make(match);
-        }
-    }
-    return null;
+    return linkAtLine(text.slice(start, newline < 0 ? text.length : newline), index - start);
 }
 
 /**
  * What Enter should do at the end of `line`: { insert } to continue a list or quote,
  * { replace } to end it (an empty item ends the list, or moves up a level if nested),
- * or null for a plain newline.
+ * or null for a plain newline. The core decides (core/editing.blood).
  */
-export function continuation(line) {
-    const item = line.match(LIST_ITEM);
-    if (item) {
-        const [, indent, marker, task, rest] = item;
-        if (!rest.trim()) {
-            if (!indent) return { replace: '' };
-            return { replace: `${indent.replace(/(\t| {1,4})$/, '')}${marker}${task ? '[ ] ' : ''}` };
-        }
-        const number = marker.match(/^(\d+)([.)])(\s+)$/);
-        const next = number ? `${Number(number[1]) + 1}${number[2]}${number[3]}` : marker;
-        return { insert: `\n${indent}${next}${task ? '[ ] ' : ''}` };
-    }
-    const quote = line.match(QUOTE);
-    if (quote) return quote[2].trim() ? { insert: `\n${quote[1]}` } : { replace: '' };
-    return null;
-}
+export { continuation };
 
 /** Cycle a line through "- [ ] " → "- [x] " → "- [ ] ", turning plain lines into tasks. */
-export function toggleTaskLine(line) {
-    const item = line.match(LIST_ITEM);
-    if (item) {
-        const [, indent, marker, task, rest] = item;
-        if (!task) return `${indent}${marker}[ ] ${rest}`;
-        return `${indent}${marker}${/\[ \]/.test(task) ? '[x] ' : '[ ] '}${rest}`;
-    }
-    const indent = line.match(/^\s*/)[0];
-    return `${indent}- [ ] ${line.slice(indent.length)}`;
-}
+export const toggleTaskLine = (line) => mapLines(line, 'task');
 
 /** Pixel position of the caret inside a textarea, relative to the textarea's top-left. */
 function caretPosition(textarea, index) {
@@ -303,14 +266,15 @@ export class NoteEditor {
     }
 
     /** Apply `fn(line)` to every line touched by the selection. */
-    mapLines(fn) {
+    /** Apply a core line transform ('task', 'heading', 'list', 'indent', 'outdent') to the selected lines. */
+    mapLines(op) {
         const area = this.textarea;
         const first = this.lineBounds(area.selectionStart).start;
         const last = this.lineBounds(Math.max(area.selectionStart, area.selectionEnd)).end;
-        const lines = area.value.slice(first, last).split('\n');
-        const next = lines.map(fn).join('\n');
+        const block = area.value.slice(first, last);
+        const next = mapLines(block, op);
         const caretShift = next.length - (last - first);
-        const single = lines.length === 1;
+        const single = !block.includes('\n');
         const caret = single ? Math.max(first, area.selectionStart + caretShift) : null;
         this.replace(first, last, next, single ? [caret, caret] : [first, first + next.length]);
     }
@@ -413,21 +377,15 @@ export class NoteEditor {
     }
 
     toggleTask() {
-        this.mapLines(toggleTaskLine);
+        this.mapLines('task');
     }
 
     cycleHeading() {
-        this.mapLines((line) => {
-            const heading = line.match(/^(#{1,6})\s+(.*)$/);
-            if (!heading) return `# ${line}`;
-            return heading[1].length >= 3 ? heading[2] : `${heading[1]}# ${heading[2]}`;
-        });
+        this.mapLines('heading');
     }
 
     toggleList() {
-        this.mapLines((line) =>
-            /^\s*[-*+]\s/.test(line) ? line.replace(/^(\s*)[-*+]\s+/, '$1') : line.replace(/^(\s*)/, '$1- '),
-        );
+        this.mapLines('list');
     }
 
     insertLink() {
@@ -438,7 +396,7 @@ export class NoteEditor {
     }
 
     indent(outdent) {
-        this.mapLines((line) => (outdent ? line.replace(/^(\t| {1,4})/, '') : `\t${line}`));
+        this.mapLines(outdent ? 'outdent' : 'indent');
     }
 
     onKeydown(event) {
