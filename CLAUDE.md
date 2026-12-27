@@ -84,9 +84,16 @@ cd frontend && npm run vendor                                             # refr
   they get a name or text (`app.keepDraft`); left empty, they're deleted (`app.discardDraft`).
   Notes open in editing view; only focus the editor on a fine pointer or an explicit "write"
   action (today, new, capture), so phones don't pop the keyboard on every note.
-- **Rendering** (`render.js`): marked + extensions for Obsidian syntax, sanitized with DOMPurify,
-  then `hydrate()` adds images, embeds, callouts, math, highlighting. Link resolution follows
-  Obsidian (`links.js`).
+- **Rendering** (core `render.blood`, `dom.blood`; `render.js`): three passes in the core.
+  `protect` turns Obsidian syntax into placeholders (U+E000 n U+E001) outside fences and code
+  spans, and adds a hard break to each line; Blood's `md` renders GFM with raw HTML; `rebuild`
+  parses that HTML (`nosk.dom`) and writes it out again: allowlisted elements and attributes
+  only, URLs checked (`scheme_of` ignores whitespace like browsers do), vault links and images
+  resolved, ```chart/```query blocks filled, placeholders replaced (by their source text in code
+  and attributes). Never emit text or attributes unescaped there. `renderNote` passes the
+  `LinkIndex`'s vault and, through `useCoreVault()` (set in `app.js`), the notes' vault for
+  citations and queries. `hydrate()` then adds images, embeds, callouts, math, highlighting.
+  marked and DOMPurify are only loaded by `legacy.html`.
 - **Papers** (`papers.js`, `papers-view.js`, core `papers.blood`): `PaperLibrary` reads each PDF
   with pdf.js (text per page, page-1 lines with font sizes) and caches the result in IndexedDB
   (`nosk-papers`, keyed by blob sha, else path + version; bump `READER` to read everything
@@ -98,8 +105,8 @@ cd frontend && npm run vendor                                             # refr
 - **Citations** (core `cite.blood`, `bibtex.blood`): pandoc syntax. The core vault indexes each
   note's `citekey` property (first path wins) and resolves, formats (`citeAt`), lists
   (`citeRefs`) and suggests (`citeSuggest`) citations; citations are also `Cite` links, so
-  backlinks and the graph see them. `render.js` gets them through `useCitations()` (set in
-  `app.js`) and appends a References section; `showFile` loads the core vault first when the
+  backlinks and the graph see them. The core renderer formats them with the notes' vault
+  (`useCoreVault()`) and appends a References section; `showFile` loads the core vault first when the
   note has an `@`. A bare `@word` is a citation only when a note has that citekey. BibTeX
   import/export is `importBibtex`/`bibtex` on `CoreVault`, driven from the Papers view.
 - **Templates** (`templates.js`, core `templates.blood`): the folder is Settings →
@@ -108,8 +115,8 @@ cd frontend && npm run vendor                                             # refr
   from a template gets `nosk-template: "[[path]]"`. Wikilinks in properties count as links
   (`vault.blood` `links_of`), so backlinks and the graph see them.
 - **Queries** (core `query.blood`): Dataview's language (TABLE/LIST/TASK, FROM, WHERE, SORT,
-  LIMIT). `render.js` renders ```dataview/```query blocks through `useQueries()` (set in
-  `app.js`); cells are markdown, rendered inline. A note with a query re-renders on any vault
+  LIMIT). The core renderer runs ```dataview/```query blocks on the notes' vault
+  (`useCoreVault()`); cells are markdown, rendered inline. A note with a query re-renders on any vault
   change (`showingQuery`), keeping reading view; ticking a TASK result rewrites that line of
   its note (`toggleQueryTask`, which re-checks the line first).
 - **Data** (`data-view.js`, `css/data.css`, core `data.blood` on Blood's `csv` package): the

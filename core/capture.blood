@@ -6,207 +6,25 @@ namespace nosk.capture
 // page's title, author, date, site and description become properties. Links and images keep
 // absolute URLs. Nothing is fetched here.
 
-// ---------------------------------------------------------------- tree
-
-priv struct Node {
-    tag: str
-    attrs: Vec<(str, str)> = []
-    text: str = ""
-    children: Vec<u64> = []
-    parent: u64 = 0
-}
-
-priv const VOID: [str; 15] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"]
-/// Elements whose content is raw text that never holds tags.
-priv const RAW: [str; 6] = ["script", "style", "textarea", "title", "noscript", "template"]
-/// Opening one of these closes an open <p>.
-priv const BLOCK: [str; 26] = ["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section", "table"]
-
-priv fn has(list: [str], s: str) -> bool {
-    for x in list { if x == s { return true } }
-    false
-}
-
-priv fn attr(n: Node, name: str) -> str {
-    for a in n.attrs { if a.0 == name { return a.1.clone() } }
-    ""
-}
-
-priv fn is_name_byte(b: u8) -> bool {
-    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' || b == ':' || b == '_'
-}
-
-/// Parse HTML into a tree; nodes[0] is the root.
-priv fn parse(src: str) -> Vec<Node> {
-    let nodes: Vec<Node> = [Node { tag: "#root" }]
-    let stack: Vec<u64> = [0]
-    let n = src.len()
-    let i: u64 = 0
-    let text_start: u64 = 0
-    while i < n {
-        if src.byte(i) != '<' || i + 1 >= n { i += 1; continue }
-        let next = src.byte(i + 1)
-        let is_tag = std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?'
-        if !is_tag { i += 1; continue }
-        // Text before the tag.
-        if i > text_start { add_text(mut nodes, stack, src[text_start..i].clone()) }
-        if next == '!' || next == '?' {
-            // Comment, doctype or processing instruction: skip it.
-            let end = if src[i..].starts_with("<!--") { (find_from(src, "-->", i + 4) ?? n) + 3 } else { (find_from(src, ">", i) ?? n) + 1 }
-            i = std.num.min(end, n)
-            text_start = i
-            continue
-        }
-        let closing = next == '/'
-        let j = if closing { i + 2 } else { i + 1 }
-        let name_start = j
-        while j < n && is_name_byte(src.byte(j)) { j += 1 }
-        let name = std.text.lower(src[name_start..j])
-        // Attributes up to '>' (quotes respected).
-        let attrs: Vec<(str, str)> = []
-        let self_closing = false
-        while j < n && src.byte(j) != '>' {
-            let b = src.byte(j)
-            if b == '/' { self_closing = true; j += 1; continue }
-            if std.text.is_ascii_space(b) { j += 1; continue }
-            self_closing = false
-            let a_start = j
-            while j < n && !std.text.is_ascii_space(src.byte(j)) && src.byte(j) != '=' && src.byte(j) != '>' && !(src.byte(j) == '/' && j + 1 < n && src.byte(j + 1) == '>') { j += 1 }
-            let a_name = std.text.lower(src[a_start..j])
-            while j < n && std.text.is_ascii_space(src.byte(j)) { j += 1 }
-            let value = ""
-            if j < n && src.byte(j) == '=' {
-                j += 1
-                while j < n && std.text.is_ascii_space(src.byte(j)) { j += 1 }
-                if j < n && (src.byte(j) == '"' || src.byte(j) == '\'') {
-                    let q = src.byte(j)
-                    let v_start = j + 1
-                    j = v_start
-                    while j < n && src.byte(j) != q { j += 1 }
-                    value = src[v_start..std.num.min(j, n)].clone()
-                    if j < n { j += 1 }
-                } else {
-                    let v_start = j
-                    while j < n && !std.text.is_ascii_space(src.byte(j)) && src.byte(j) != '>' { j += 1 }
-                    value = src[v_start..j].clone()
-                }
-            }
-            if !a_name.is_empty() { attrs.push((a_name, html.decode_entities_in(value, html.DecodeContext.Attribute))) }
-        }
-        i = std.num.min(j + 1, n)
-        text_start = i
-        if name.is_empty() { continue }
-        if closing {
-            close(mut stack, nodes, name)
-            continue
-        }
-        // Implied closes.
-        if has(BLOCK, name) { close_p(mut stack, nodes) }
-        if name == "li" { close_until(mut stack, nodes, "li", ["ul", "ol"]) }
-        if name == "dt" || name == "dd" { close_until(mut stack, nodes, "dd", ["dl"]); close_until(mut stack, nodes, "dt", ["dl"]) }
-        if name == "tr" { close_until(mut stack, nodes, "tr", ["table"]) }
-        if name == "td" || name == "th" { close_until(mut stack, nodes, "td", ["tr", "table"]); close_until(mut stack, nodes, "th", ["tr", "table"]) }
-        if name == "option" { close_until(mut stack, nodes, "option", ["select"]) }
-        let id = nodes.len()
-        let parent = stack[stack.len() - 1]
-        nodes.push(Node { tag: name.clone(), attrs, parent })
-        nodes[parent].children.push(id)
-        if has(RAW, name) {
-            // Everything up to </name> is its text.
-            let end_tag = "</$name"
-            let end = find_ci(src, end_tag, i) ?? n
-            nodes[id].text = src[i..end].clone()
-            let gt = find_from(src, ">", end) ?? n
-            i = std.num.min(gt + 1, n)
-            text_start = i
-            continue
-        }
-        if !has(VOID, name) && !self_closing { stack.push(id) }
-    }
-    if n > text_start { add_text(mut nodes, stack, src[text_start..n].clone()) }
-    nodes
-}
-
-priv fn find_from(s: str, pat: str, from: u64) -> Option<u64> {
-    if from >= s.len() { return .None }
-    .Some(s.find_from(pat, from) catch { std.NotFound => return .None })
-}
-
-/// Case-insensitive find of an ASCII pattern.
-priv fn find_ci(s: str, pat: str, from: u64) -> Option<u64> {
-    let m = pat.len()
-    if m == 0 || s.len() < m { return .None }
-    let i = from
-    while i + m <= s.len() {
-        let ok = for k in 0..m {
-            let a = s.byte(i + k)
-            let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
-            if la != pat.byte(k) { break false }
-        } else {
-            true
-        }
-        if ok { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-priv fn add_text(mut nodes: Vec<Node>, stack: Vec<u64>, raw: str) {
-    let parent = stack[stack.len() - 1]
-    let id = nodes.len()
-    nodes.push(Node { tag: "", text: html.decode_entities(raw), parent })
-    nodes[parent].children.push(id)
-}
-
-/// Close the nearest open `name`, and everything opened inside it.
-priv fn close(mut stack: Vec<u64>, nodes: Vec<Node>, name: str) {
-    let k = stack.len()
-    while k > 1 {
-        k -= 1
-        if nodes[stack[k]].tag == name {
-            stack.truncate(k)
-            return
-        }
-    }
-}
-
-priv fn close_p(mut stack: Vec<u64>, nodes: Vec<Node>) {
-    close_until(mut stack, nodes, "p", ["div", "section", "article", "main", "td", "th", "li", "blockquote", "body"])
-}
-
-/// Close an open `name` unless one of `walls` is opened after it.
-priv fn close_until(mut stack: Vec<u64>, nodes: Vec<Node>, name: str, walls: [str]) {
-    let k = stack.len()
-    while k > 1 {
-        k -= 1
-        let tag = nodes[stack[k]].tag.clone()
-        if tag == name {
-            stack.truncate(k)
-            return
-        }
-        if has(walls, tag) { return }
-    }
-}
-
 // ---------------------------------------------------------------- text helpers
 
 /// All the text under `id` (raw elements excluded), whitespace collapsed.
-priv fn text_of(nodes: Vec<Node>, id: u64) -> str {
+priv fn text_of(nodes: Vec<nosk.dom.Node>, id: u64) -> str {
     let out = ""
     collect_text(nodes, id, mut out)
     collapse(out).trim().clone()
 }
 
-priv fn collect_text(nodes: Vec<Node>, id: u64, mut out: str) {
+priv fn collect_text(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str) {
     let node = nodes[id].clone()
     if node.tag.is_empty() {
         out.push(node.text)
         return
     }
-    if has(RAW, node.tag) { return }
+    if nosk.dom.has(nosk.dom.RAW, node.tag) { return }
     for c in node.children {
         collect_text(nodes, c, mut out)
-        if nodes[c].tag == "br" || has(BLOCK, nodes[c].tag) { out.push(" ") }
+        if nodes[c].tag == "br" || nosk.dom.has(nosk.dom.BLOCK, nodes[c].tag) { out.push(" ") }
     }
 }
 
@@ -228,7 +46,7 @@ priv fn collapse(s: str) -> str {
 }
 
 /// Text of links under `id`, to tell link lists from prose.
-priv fn link_text_len(nodes: Vec<Node>, id: u64) -> u64 {
+priv fn link_text_len(nodes: Vec<nosk.dom.Node>, id: u64) -> u64 {
     if nodes[id].tag == "a" { return text_of(nodes, id).len() }
     let total: u64 = 0
     for c in nodes[id].children.clone() {
@@ -249,20 +67,20 @@ pub struct Page {
     pub markdown: str = ""
 }
 
-priv fn find_all(nodes: Vec<Node>, tag: str) -> Vec<u64> {
+priv fn find_all(nodes: Vec<nosk.dom.Node>, tag: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..nodes.len() { if nodes[i].tag == tag { out.push(i) } }
     out
 }
 
-priv fn meta(nodes: Vec<Node>, keys: [str]) -> str {
+priv fn meta(nodes: Vec<nosk.dom.Node>, keys: [str]) -> str {
     for key in keys {
         for i in find_all(nodes, "meta") {
-            let name = std.text.lower(attr(nodes[i], "name"))
-            let prop = std.text.lower(attr(nodes[i], "property"))
-            let item = std.text.lower(attr(nodes[i], "itemprop"))
+            let name = std.text.lower(nosk.dom.attr(nodes[i], "name"))
+            let prop = std.text.lower(nosk.dom.attr(nodes[i], "property"))
+            let item = std.text.lower(nosk.dom.attr(nodes[i], "itemprop"))
             if name == key || prop == key || item == key {
-                let v = collapse(attr(nodes[i], "content")).trim().clone()
+                let v = collapse(nosk.dom.attr(nodes[i], "content")).trim().clone()
                 if !v.is_empty() { return v }
             }
         }
@@ -287,7 +105,7 @@ pub fn resolve(base: str, href: str) -> str {
     let k: u64 = 0
     while k < h.len() && (std.text.is_ascii_alpha(h.byte(k)) || (k > 0 && (std.text.is_ascii_digit(h.byte(k)) || h.byte(k) == '+' || h.byte(k) == '-' || h.byte(k) == '.'))) { k += 1 }
     if k > 0 && k < h.len() && h.byte(k) == ':' { return h }
-    let scheme_end = find_from(base, "://", 0) ?? 0
+    let scheme_end = nosk.dom.find_from(base, "://", 0) ?? 0
     if scheme_end == 0 { return h }
     let scheme = base[..scheme_end].clone()
     let host_start = scheme_end + 3
@@ -340,9 +158,9 @@ priv fn normalize(path: str) -> str {
 priv const JUNK: [str; 44] = ["comment", "comments", "share", "sharing", "social", "related", "promo", "advert", "advertisement", "ad", "ads", "newsletter", "subscribe", "sidebar", "footer", "nav", "navbar", "navbox", "navigation", "menu", "cookie", "cookies", "banner", "popup", "modal", "breadcrumb", "breadcrumbs", "signup", "recommended", "sponsor", "sponsored", "toc", "editsection", "noprint", "interlanguage", "lang", "catlinks", "printfooter", "jump", "skip", "sitesub", "shortdescription", "masthead", "byline"]
 
 /// The words in an element's class and id.
-priv fn class_words(n: Node) -> Vec<str> {
+priv fn class_words(n: nosk.dom.Node) -> Vec<str> {
     let out: Vec<str> = []
-    let all = std.text.lower("${attr(n, "class")} ${attr(n, "id")}")
+    let all = std.text.lower("${nosk.dom.attr(n, "class")} ${nosk.dom.attr(n, "id")}")
     let word = ""
     for c: u32 in all.chars() {
         if c == ' ' || c == '-' || c == '_' || c == '\t' || c == '\n' {
@@ -356,20 +174,20 @@ priv fn class_words(n: Node) -> Vec<str> {
     out
 }
 
-priv fn is_junk(n: Node) -> bool {
+priv fn is_junk(n: nosk.dom.Node) -> bool {
     let tag = n.tag.clone()
     if tag == "nav" || tag == "aside" || tag == "footer" || tag == "form" || tag == "button" || tag == "iframe" || tag == "select" || tag == "input" || tag == "svg" || tag == "canvas" || tag == "dialog" { return true }
-    if attr(n, "hidden") != "" || attr(n, "aria-hidden") == "true" { return true }
-    let role = attr(n, "role")
+    if nosk.dom.attr(n, "hidden") != "" || nosk.dom.attr(n, "aria-hidden") == "true" { return true }
+    let role = nosk.dom.attr(n, "role")
     if role == "navigation" || role == "complementary" || role == "contentinfo" || role == "banner" || role == "dialog" { return true }
     // Code keeps its classes ("lang-python") without being judged by them.
     if tag == "pre" || tag == "code" || tag == "article" || tag == "main" || tag == "body" { return false }
-    for w in class_words(n) { if has(JUNK, w) { return true } }
+    for w in class_words(n) { if nosk.dom.has(JUNK, w) { return true } }
     false
 }
 
 /// The element holding the article: the best-scored paragraph parent.
-priv fn main_content(nodes: Vec<Node>) -> u64 {
+priv fn main_content(nodes: Vec<nosk.dom.Node>) -> u64 {
     // <article> or <main> when there's exactly one with real text.
     for tag in ["article", "main"] {
         let found = find_all(nodes, tag)
@@ -437,22 +255,22 @@ priv fn escape_inline(s: str) -> str {
 }
 
 /// Inline markdown for the children of `id`.
-priv fn inline(nodes: Vec<Node>, id: u64, w: Writer) -> str {
+priv fn inline(nodes: Vec<nosk.dom.Node>, id: u64, w: Writer) -> str {
     let out = ""
     for c in nodes[id].children.clone() { out.push(inline_node(nodes, c, w)) }
     out
 }
 
-priv fn inline_node(nodes: Vec<Node>, id: u64, w: Writer) -> str {
+priv fn inline_node(nodes: Vec<nosk.dom.Node>, id: u64, w: Writer) -> str {
     let node = nodes[id].clone()
     let tag = node.tag.clone()
     if tag.is_empty() { return escape_inline(collapse(node.text)) }
-    if has(RAW, tag) || is_junk(node) { return "" }
+    if nosk.dom.has(nosk.dom.RAW, tag) || is_junk(node) { return "" }
     if tag == "br" { return "\n" }
     if tag == "img" { return image(node, w) }
     let inner = inline(nodes, id, w)
     if tag == "a" {
-        let href = attr(node, "href")
+        let href = nosk.dom.attr(node, "href")
         let label = inner.trim().clone()
         if label.is_empty() || href.is_empty() || href.starts_with("javascript:") { return inner }
         return "[$label](${url_text(resolve(w.base, href))})"
@@ -483,10 +301,10 @@ priv fn edges(s: str) -> (str, str) {
     (lead, trail)
 }
 
-priv fn image(node: Node, w: Writer) -> str {
-    let src = if attr(node, "src").is_empty() || attr(node, "src").starts_with("data:") { attr(node, "data-src") } else { attr(node, "src") }
+priv fn image(node: nosk.dom.Node, w: Writer) -> str {
+    let src = if nosk.dom.attr(node, "src").is_empty() || nosk.dom.attr(node, "src").starts_with("data:") { nosk.dom.attr(node, "data-src") } else { nosk.dom.attr(node, "src") }
     if src.is_empty() || src.starts_with("data:") { return "" }
-    let alt = collapse(attr(node, "alt")).trim().replace("[", "").replace("]", "")
+    let alt = collapse(nosk.dom.attr(node, "alt")).trim().replace("[", "").replace("]", "")
     "![$alt](${url_text(resolve(w.base, src))})"
 }
 
@@ -507,11 +325,11 @@ priv fn block(mut w: Writer, text: str) {
 }
 
 priv fn is_inline_tag(tag: str) -> bool {
-    tag.is_empty() || has(["a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "del", "dfn", "em", "i", "img", "ins", "kbd", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "u", "var", "font", "label", "wbr"], tag)
+    tag.is_empty() || nosk.dom.has(["a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "del", "dfn", "em", "i", "img", "ins", "kbd", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "u", "var", "font", "label", "wbr"], tag)
 }
 
 /// Markdown blocks for the children of `id`.
-priv fn blocks(nodes: Vec<Node>, id: u64, mut w: Writer) {
+priv fn blocks(nodes: Vec<nosk.dom.Node>, id: u64, mut w: Writer) {
     let run = ""
     for c in nodes[id].children.clone() {
         let tag = nodes[c].tag.clone()
@@ -533,10 +351,10 @@ priv fn line_text(s: str) -> str {
     std.text.join(lines, "  \n").trim().clone()
 }
 
-priv fn block_node(nodes: Vec<Node>, id: u64, mut w: Writer) {
+priv fn block_node(nodes: Vec<nosk.dom.Node>, id: u64, mut w: Writer) {
     let node = nodes[id].clone()
     let tag = node.tag.clone()
-    if has(RAW, tag) || is_junk(node) { return }
+    if nosk.dom.has(nosk.dom.RAW, tag) || is_junk(node) { return }
     if tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' {
         let level = (tag.byte(1) - '0').to_u64()
         let text = collapse(inline(nodes, id, w)).trim().clone()
@@ -589,13 +407,13 @@ priv fn block_node(nodes: Vec<Node>, id: u64, mut w: Writer) {
     blocks(nodes, id, mut w)
 }
 
-priv fn pre_text(nodes: Vec<Node>, id: u64) -> str {
+priv fn pre_text(nodes: Vec<nosk.dom.Node>, id: u64) -> str {
     let out = ""
     raw_text(nodes, id, mut out)
     out
 }
 
-priv fn raw_text(nodes: Vec<Node>, id: u64, mut out: str) {
+priv fn raw_text(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str) {
     let node = nodes[id].clone()
     if node.tag.is_empty() { out.push(node.text); return }
     if node.tag == "br" { out.push("\n"); return }
@@ -603,10 +421,10 @@ priv fn raw_text(nodes: Vec<Node>, id: u64, mut out: str) {
 }
 
 /// "language-python" (or "lang-python") on the <pre> or its <code>.
-priv fn code_lang(nodes: Vec<Node>, id: u64) -> str {
-    let classes = attr(nodes[id], "class")
+priv fn code_lang(nodes: Vec<nosk.dom.Node>, id: u64) -> str {
+    let classes = nosk.dom.attr(nodes[id], "class")
     for c in nodes[id].children.clone() {
-        if nodes[c].tag == "code" { classes = "$classes ${attr(nodes[c], "class")}" }
+        if nodes[c].tag == "code" { classes = "$classes ${nosk.dom.attr(nodes[c], "class")}" }
     }
     for word in classes.split(" ") {
         if word.starts_with("language-") { return word["language-".len()..].clone() }
@@ -615,7 +433,7 @@ priv fn code_lang(nodes: Vec<Node>, id: u64) -> str {
     ""
 }
 
-priv fn list(nodes: Vec<Node>, id: u64, ordered: bool, mut w: Writer) {
+priv fn list(nodes: Vec<nosk.dom.Node>, id: u64, ordered: bool, mut w: Writer) {
     let k: u64 = 0
     for c in nodes[id].children.clone() {
         if nodes[c].tag != "li" { continue }
@@ -640,7 +458,7 @@ priv fn list(nodes: Vec<Node>, id: u64, ordered: bool, mut w: Writer) {
     w.out.push("\n")
 }
 
-priv fn table(nodes: Vec<Node>, id: u64, mut w: Writer) {
+priv fn table(nodes: Vec<nosk.dom.Node>, id: u64, mut w: Writer) {
     let rows: Vec<Vec<str>> = []
     collect_rows(nodes, id, mut rows, w)
     if rows.is_empty() { return }
@@ -664,7 +482,7 @@ priv fn table(nodes: Vec<Node>, id: u64, mut w: Writer) {
     block(mut w, out)
 }
 
-priv fn collect_rows(nodes: Vec<Node>, id: u64, mut rows: Vec<Vec<str>>, w: Writer) {
+priv fn collect_rows(nodes: Vec<nosk.dom.Node>, id: u64, mut rows: Vec<Vec<str>>, w: Writer) {
     for c in nodes[id].children.clone() {
         let tag = nodes[c].tag.clone()
         if tag == "tr" {
@@ -710,17 +528,17 @@ priv fn tidy(md: str) -> str {
 
 /// Read a page: its facts and its article as markdown.
 pub fn read_page(src: str, url: str) -> Page {
-    let nodes = parse(src)
+    let nodes = nosk.dom.parse(src)
     let p = Page {}
     // <base href> changes how relative links resolve.
     let base_url = url.clone()
     for i in find_all(nodes, "base") {
-        let h = attr(nodes[i], "href")
+        let h = nosk.dom.attr(nodes[i], "href")
         if !h.is_empty() { base_url = resolve(url, h); break }
     }
     let canonical = ""
     for i in find_all(nodes, "link") {
-        if std.text.lower(attr(nodes[i], "rel")) == "canonical" { canonical = resolve(base_url, attr(nodes[i], "href")); break }
+        if std.text.lower(nosk.dom.attr(nodes[i], "rel")) == "canonical" { canonical = resolve(base_url, nosk.dom.attr(nodes[i], "href")); break }
     }
     p.url = if canonical.starts_with("http") { canonical } else { url.clone() }
     p.site = meta(nodes, ["og:site_name", "application-name"])
@@ -752,7 +570,7 @@ pub fn read_page(src: str, url: str) -> Page {
     p.published = date_part(meta(nodes, ["article:published_time", "datepublished", "date", "dc.date", "pubdate", "og:updated_time"]))
     if p.published.is_empty() {
         let times = find_all(nodes, "time")
-        if times.len() > 0 { p.published = date_part(attr(nodes[times[0]], "datetime")) }
+        if times.len() > 0 { p.published = date_part(nosk.dom.attr(nodes[times[0]], "datetime")) }
     }
     p.description = meta(nodes, ["description", "og:description", "twitter:description"])
     let root = main_content(nodes)

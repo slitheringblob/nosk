@@ -1,14 +1,14 @@
-// Obsidian-flavoured markdown to HTML: [[wikilinks]], ![[embeds]], #tags, ==highlights==,
-// %%comments%%, $math$, callouts, frontmatter and custom task states, on top of marked's GFM.
-// renderNote() returns sanitized HTML; hydrate() then fills in the parts that need the DOM or
-// the vault (images, embedded notes, math, syntax highlighting).
+// Obsidian-flavoured markdown to HTML. The Blood core renders it (core/render.blood: Blood's md
+// plus [[wikilinks]], ![[embeds]], #tags, ==highlights==, %%comments%%, $math$, citations and
+// query blocks, then a sanitizing rebuild); renderNote() returns that HTML. hydrate() then fills
+// in what needs the DOM or the vault (images, embedded notes, callouts, math, code highlighting).
 import { highlightCode, renderMath } from '../markdown.js';
-import { escapeHTML } from '../utils.js';
-import { isExcalidrawFile, isExcalidrawPath, renderExcalidrawSvg } from './excalidraw.js';
-import { displayName, parseLinkTarget } from './links.js';
+import { renderMarkdown } from './core.js';
+import { isExcalidrawFile, renderExcalidrawSvg } from './excalidraw.js';
+import { displayName } from './links.js';
 import { hydratePdfEmbed } from './pdf-embed.js';
-import { chartPlaceholder, hydrateData } from './data-view.js';
-import { kindOf } from './sync.js';
+import { hydrateData } from './data-view.js';
+
 /** Hash route of a vault file, optionally scrolled to a heading or block. */
 export function noteHref(path, fragment) {
     return `#/n/${encodeURIComponent(path)}${fragment ? `?h=${encodeURIComponent(fragment)}` : ''}`;
@@ -77,104 +77,19 @@ export function noteTags(text) {
     return [...tags];
 }
 
-// ---------------------------------------------------------------- marked extensions
-
-// marked renders synchronously, so the note being rendered is passed to the renderers here.
-let context = { path: '', links: null, cited: false };
+// ---------------------------------------------------------------- rendering
 
 /**
- * Where citations are looked up: { citeAt(src), refs(body) } over the core vault (the app sets
- * it), or null to leave [@key] as text.
+ * The vault of notes citations and query blocks read (a CoreVault getter; the app sets it), or
+ * null: then [@key] stays text and query blocks show as code.
  */
-let citations = null;
-export function useCitations(source) {
-    citations = source;
-}
-
-/**
- * How ```dataview / ```query blocks run: (source, fromPath) => { kind, error, headers, rows }
- * over the core vault (the app sets it), or null to show them as code.
- */
-let queries = null;
-export function useQueries(run) {
-    queries = run;
+let notesVault = null;
+export function useCoreVault(get) {
+    notesVault = get;
 }
 
 /** True when a note has a query block (it then needs the core vault, and re-renders on changes). */
 export const hasQuery = (text) => /^\s*(```|~~~)\s*(dataview|query)\b/im.test(String(text || ''));
-
-/** A query block's answer as HTML. Cells are markdown (links, tags), rendered inline. */
-function queryHTML(source) {
-    let answer;
-    try {
-        answer = queries(source, context.path);
-    } catch (error) {
-        answer = { error: error.message };
-    }
-    if (answer.error)
-        return `<div class="query query--error"><span class="query__label">query</span> ${escapeHTML(answer.error)}</div>`;
-    const inline = (md) => markedInstance().parseInline(String(md || ''));
-    const count = answer.rows.length;
-    const footer = `<div class="query__count">${count} result${count === 1 ? '' : 's'}</div>`;
-    if (!count) return `<div class="query query--empty">No results</div>`;
-    if (answer.kind === 'table') {
-        const head = answer.headers.map((h) => `<th>${escapeHTML(h)}</th>`).join('');
-        const body = answer.rows
-            .map((row) => `<tr>${row.cells.map((cell) => `<td>${inline(cell)}</td>`).join('')}</tr>`)
-            .join('');
-        return `<div class="query"><table class="query__table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>${footer}</div>`;
-    }
-    if (answer.kind === 'list')
-        return `<div class="query"><ul class="query__list">${answer.rows.map((row) => `<li>${inline(row.cells[0])}</li>`).join('')}</ul>${footer}</div>`;
-    // TASK: grouped by note; ticking one changes it in its note.
-    const groups = new Map();
-    for (const row of answer.rows) {
-        if (!groups.has(row.path)) groups.set(row.path, []);
-        groups.get(row.path).push(row);
-    }
-    const parts = [...groups].map(([path, rows]) => {
-        const items = rows
-            .map(({ cells: [line, status, text] }) => {
-                const done = status !== ' ';
-                return `<li class="query__task${done ? ' is-done' : ''}"><input type="checkbox" class="query__check" data-task-path="${escapeHTML(path)}" data-task-line="${escapeHTML(line)}"${done ? ' checked' : ''}> ${inline(text)}</li>`;
-            })
-            .join('');
-        return `<div class="query__group"><a class="wikilink" href="${escapeHTML(noteHref(path))}">${escapeHTML(displayName(path))}</a><ul class="query__tasks">${items}</ul></div>`;
-    });
-    return `<div class="query">${parts.join('')}${footer}</div>`;
-}
-
-/** The UTF-16 length of the first `bytes` UTF-8 bytes of `text`. */
-function lengthOfBytes(text, bytes) {
-    const encoded = new TextEncoder().encode(text);
-    return new TextDecoder().decode(encoded.subarray(0, bytes)).length;
-}
-
-// Where a citation may start: "[" with an "@" before its "]", or an "@word" not inside a word,
-// path or URL (the core decides; this only finds candidates).
-const CITE_BRACKET = /\[(?!\[)[^\]\n]*@/;
-const CITE_BARE = /(^|[^\p{L}\p{N}_@/:.\\`[-])@[\p{L}\p{N}_]/u;
-
-/** A reference entry: the work links to its note, a trailing DOI/arXiv/URL links out. */
-function referenceHTML(ref) {
-    if (!ref.path) return `<li class="is-missing">${escapeHTML(ref.text)}</li>`;
-    const m = ref.text.match(/^(.*?)(?:\s+(https?:\/\/\S+|arXiv:\S+))?$/);
-    const main = `<a class="references__work" href="${escapeHTML(noteHref(ref.path))}">${escapeHTML(m?.[1] ?? ref.text)}</a>`;
-    const tail = m?.[2];
-    if (!tail) return `<li id="ref-${escapeHTML(ref.key)}">${main}</li>`;
-    const url = tail.startsWith('arXiv:') ? `https://arxiv.org/abs/${tail.slice(6)}` : tail;
-    return `<li id="ref-${escapeHTML(ref.key)}">${main} <a href="${escapeHTML(url)}">${escapeHTML(tail)}</a></li>`;
-}
-
-function safeDecode(value) {
-    try {
-        return decodeURIComponent(value);
-    } catch {
-        return value;
-    }
-}
-
-const isExternal = (href) => /^[a-z][a-z0-9+.-]*:/i.test(href || '');
 
 /**
  * Parse Obsidian image alias/alt text for optional trailing `|width` or `|widthxheight`:
@@ -199,259 +114,10 @@ export function parseImageAlias(raw) {
     return { alt: value, width: null, height: null };
 }
 
-function sizeAttrs(width, height) {
-    if (!width) return '';
-    return ` width="${width}"${height ? ` height="${height}"` : ''}`;
-}
-
-function excalidrawEmbedHTML(resolved, alias) {
-    const { width, height } = parseImageAlias(alias);
-    const dims = `${width ? ` data-width="${width}"` : ''}${height ? ` data-height="${height}"` : ''}`;
-    return `<div class="excalidraw-embed" data-excalidraw="${escapeHTML(resolved)}"${dims}></div>`;
-}
-
-function wikilinkHTML({ embed, raw }) {
-    const { target, fragment, alias } = parseLinkTarget(raw);
-    const resolved = context.links?.resolveWikilink(target, context.path) ?? null;
-    const label = escapeHTML(alias && !embed ? alias : fragment && !target ? fragment : raw.split('|')[0]);
-    if (!resolved) {
-        return `<a class="wikilink is-unresolved" title="Not in this vault">${embed ? '⧉ ' : ''}${label}</a>`;
-    }
-    const kind = kindOf(resolved);
-    const path = escapeHTML(resolved);
-    if (embed && isExcalidrawPath(resolved)) {
-        return excalidrawEmbedHTML(resolved, alias);
-    }
-    if (embed && kind === 'image') {
-        const { alt, width, height } = parseImageAlias(alias);
-        return `<img class="vault-img" data-vault-src="${path}" alt="${escapeHTML(alt || displayName(resolved))}"${sizeAttrs(width, height)}>`;
-    }
-    if (embed && kind === 'note') {
-        return `<div class="note-embed" data-embed="${path}" data-fragment="${escapeHTML(fragment || '')}"></div>`;
-    }
-    // ![[data.csv]] shows the first rows as a table.
-    if (embed && /\.(csv|tsv)$/i.test(resolved)) {
-        return `<div class="csv-embed" data-csv="${path}"></div>`;
-    }
-    // ![[paper.pdf#page=3]] shows that page; a whole PDF stays a link.
-    if (embed && kind === 'pdf' && /(?:^|&)page=\d/.test(fragment || '')) {
-        const { width } = parseImageAlias(alias);
-        const dims = width ? ` data-width="${width}"` : '';
-        return `<div class="pdf-embed" data-pdf="${path}" data-fragment="${escapeHTML(fragment || '')}"${dims}></div>`;
-    }
-    const href = escapeHTML(noteHref(resolved, fragment));
-    const text = embed ? `⧉ ${escapeHTML(alias || displayName(resolved))}` : label;
-    return `<a class="wikilink${kind === 'note' ? '' : ' wikilink--file'}" href="${href}">${text}</a>`;
-}
-
-const extensions = [
-    {
-        // [@key], [see @a, p. 3; @b], [-@key], @key: pandoc citations, formatted by the core.
-        name: 'citation',
-        level: 'inline',
-        start: (src) => {
-            if (!citations) return undefined;
-            const bracket = src.search(CITE_BRACKET);
-            const bare = src.match(CITE_BARE);
-            const at = bare ? bare.index + bare[1].length : -1;
-            const first = [bracket, at].filter((i) => i >= 0);
-            return first.length ? Math.min(...first) : undefined;
-        },
-        tokenizer: (src) => {
-            if (!citations || (src[0] !== '[' && src[0] !== '@')) return undefined;
-            if (src[0] === '[' && !/^\[[^\]\n]*@/.test(src)) return undefined;
-            // A citation is at most a few hundred bytes; the core needn't see the rest.
-            const head = src.slice(0, 800);
-            const hit = citations.citeAt(head);
-            if (!hit) return undefined;
-            return { type: 'citation', raw: head.slice(0, lengthOfBytes(head, hit.length)), pieces: hit.pieces };
-        },
-        renderer: (token) => {
-            context.cited = true;
-            const parts = token.pieces.map((p) => {
-                if (p.path)
-                    return `<a class="cite__work" href="${escapeHTML(noteHref(p.path))}" title="${escapeHTML(p.tip)}">${escapeHTML(p.text)}</a>`;
-                if (p.missing)
-                    return `<span class="cite__missing" title="${escapeHTML(p.tip)}">${escapeHTML(p.text)}</span>`;
-                return escapeHTML(p.text);
-            });
-            return `<span class="cite">${parts.join('')}</span>`;
-        },
-    },
-    {
-        name: 'comment',
-        level: 'block',
-        start: (src) => src.match(/^%%/m)?.index,
-        tokenizer: (src) => {
-            const match = src.match(/^%%[\s\S]*?%%[ \t]*(?:\n|$)/);
-            return match ? { type: 'comment', raw: match[0] } : undefined;
-        },
-        renderer: () => '',
-    },
-    {
-        name: 'mathBlock',
-        level: 'block',
-        start: (src) => src.match(/^\$\$/m)?.index,
-        tokenizer: (src) => {
-            const match = src.match(/^\$\$([\s\S]+?)\$\$[ \t]*(?:\n|$)/);
-            return match ? { type: 'mathBlock', raw: match[0], tex: match[1].trim() } : undefined;
-        },
-        renderer: (token) => `<div class="math-block" data-tex="${escapeHTML(token.tex)}"></div>`,
-    },
-    {
-        name: 'inlineComment',
-        level: 'inline',
-        start: (src) => (src.indexOf('%%') >= 0 ? src.indexOf('%%') : undefined),
-        tokenizer: (src) => {
-            const match = src.match(/^%%[\s\S]*?%%/);
-            return match ? { type: 'inlineComment', raw: match[0] } : undefined;
-        },
-        renderer: () => '',
-    },
-    {
-        name: 'wikilink',
-        level: 'inline',
-        start: (src) => {
-            const index = src.search(/!?\[\[/);
-            return index >= 0 ? index : undefined;
-        },
-        tokenizer: (src) => {
-            const match = src.match(/^(!?)\[\[([^\[\]\n]+?)\]\]/);
-            return match ? { type: 'wikilink', raw: match[0], embed: Boolean(match[1]), target: match[2] } : undefined;
-        },
-        renderer: (token) => wikilinkHTML({ embed: token.embed, raw: token.target }),
-    },
-    {
-        name: 'highlight',
-        level: 'inline',
-        start: (src) => (src.indexOf('==') >= 0 ? src.indexOf('==') : undefined),
-        tokenizer(src) {
-            const match = src.match(/^==(?=\S)([\s\S]*?\S)==/);
-            if (!match) return undefined;
-            return { type: 'highlight', raw: match[0], tokens: this.lexer.inlineTokens(match[1]) };
-        },
-        renderer(token) {
-            return `<mark>${this.parser.parseInline(token.tokens)}</mark>`;
-        },
-    },
-    {
-        name: 'mathInline',
-        level: 'inline',
-        start: (src) => (src.indexOf('$') >= 0 ? src.indexOf('$') : undefined),
-        tokenizer: (src) => {
-            const match = src.match(/^\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?!\d)/) || src.match(/^\$([^\s$])\$(?!\d)/);
-            return match ? { type: 'mathInline', raw: match[0], tex: match[1] } : undefined;
-        },
-        renderer: (token) => `<span class="math-inline" data-tex="${escapeHTML(token.tex)}"></span>`,
-    },
-    {
-        name: 'tag',
-        level: 'inline',
-        start: (src) => {
-            const match = src.match(/(?:^|[\s(])#[\p{L}\p{N}_\-/]/u);
-            if (!match) return undefined;
-            return match.index + (match[0].length - 2);
-        },
-        tokenizer: (src) => {
-            const match = src.match(/^#([\p{L}\p{N}_\-/]*[\p{L}_\-/][\p{L}\p{N}_\-/]*)/u);
-            return match ? { type: 'tag', raw: match[0], tag: match[1] } : undefined;
-        },
-        renderer: (token) =>
-            `<a class="tag" href="#/tag/${encodeURIComponent(token.tag)}">#${escapeHTML(token.tag)}</a>`,
-    },
-    {
-        name: 'blockId',
-        level: 'inline',
-        start: (src) => {
-            const index = src.search(/ \^[A-Za-z0-9-]+(?=\n|$)/);
-            return index >= 0 ? index : undefined;
-        },
-        tokenizer: (src) => {
-            const match = src.match(/^ \^([A-Za-z0-9-]+)(?=\n|$)/);
-            return match ? { type: 'blockId', raw: match[0], id: match[1] } : undefined;
-        },
-        renderer: (token) => `<span class="block-id" data-block-id="${escapeHTML(token.id)}"></span>`,
-    },
-];
-
-// marked 12 renderers take positional arguments.
-const renderer = {
-    code(code, infostring) {
-        const lang = String(infostring || '')
-            .trim()
-            .split(/\s+/)[0]
-            .toLowerCase();
-        if ((lang === 'dataview' || lang === 'query') && queries) return queryHTML(code);
-        if (lang === 'chart') return chartPlaceholder(code);
-        return false;
-    },
-    link(href, title, text) {
-        const titleAttr = title ? ` title="${escapeHTML(title)}"` : '';
-        const resolved = isExternal(href) ? null : context.links?.resolveHref(href, context.path);
-        if (resolved) {
-            const fragment = href.includes('#') ? safeDecode(href.split('#').slice(1).join('#')) : null;
-            return `<a class="wikilink" href="${escapeHTML(noteHref(resolved, fragment))}"${titleAttr}>${text}</a>`;
-        }
-        if (href && !isExternal(href) && !href.startsWith('#')) {
-            return `<a class="wikilink is-unresolved" title="Not in this vault">${text}</a>`;
-        }
-        return false;
-    },
-    image(href, title, text) {
-        if (isExternal(href) || !href) return false;
-        const resolved = context.links?.resolveHref(href, context.path);
-        if (!resolved) return `<span class="wikilink is-unresolved">⧉ ${escapeHTML(text || href)}</span>`;
-        if (isExcalidrawPath(resolved)) return excalidrawEmbedHTML(resolved, text);
-        const { alt, width, height } = parseImageAlias(text);
-        return `<img class="vault-img" data-vault-src="${escapeHTML(resolved)}" alt="${escapeHTML(alt)}"${title ? ` title="${escapeHTML(title)}"` : ''}${sizeAttrs(width, height)}>`;
-    },
+const today = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
-
-let instance = null;
-
-function markedInstance() {
-    const lib = globalThis.window?.marked;
-    if (!lib) return null;
-    if (!instance) {
-        instance = new lib.Marked({ gfm: true, breaks: true });
-        instance.use({ extensions, renderer });
-    }
-    return instance;
-}
-
-function sanitize(html) {
-    const purify = globalThis.window?.DOMPurify;
-    if (!purify) return null;
-    const fragment = purify.sanitize(html, {
-        FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'dialog'],
-        ADD_ATTR: ['target'],
-        RETURN_DOM_FRAGMENT: true,
-    });
-    fragment.querySelectorAll('a[href]').forEach((link) => {
-        if (/^https?:/i.test(link.getAttribute('href'))) {
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-        }
-    });
-    // Rewrite raw HTML <img src="relative/path.png"> into vault-src placeholders so the browser
-    // doesn't fire a 404 against the app origin before hydrate() resolves the vault blob.
-    fragment.querySelectorAll('img[src]:not([data-vault-src])').forEach((img) => {
-        const src = img.getAttribute('src');
-        if (!src || isExternal(src) || src.startsWith('//')) return;
-        const resolved = context.links?.resolveHref(src, context.path);
-        img.removeAttribute('src');
-        if (resolved) {
-            img.classList.add('vault-img');
-            img.dataset.vaultSrc = resolved;
-        } else {
-            img.classList.add('vault-img', 'is-missing');
-            img.alt = `${img.alt || src} (not in this vault)`;
-        }
-    });
-    const container = document.createElement('div');
-    container.append(fragment);
-    return container.innerHTML;
-}
 
 /**
  * Render a note's markdown. Returns { html, data, body }; html is safe to assign to innerHTML.
@@ -459,21 +125,14 @@ function sanitize(html) {
  */
 export function renderNote(text, { path = '', links = null, references = true } = {}) {
     const { data, body } = splitFrontmatter(text);
-    const marked = markedInstance();
-    let html;
-    context = { path, links, cited: false };
-    try {
-        html = marked ? marked.parse(body) : null;
-        if (html !== null && references && context.cited && citations) {
-            const refs = citations.refs(body);
-            if (refs.length)
-                html += `<section class="references"><h2 class="references__title">References</h2><ol class="references__list">${refs.map(referenceHTML).join('')}</ol></section>`;
-        }
-        if (html !== null) html = sanitize(html);
-    } finally {
-        context = { path: '', links: null, cited: false };
-    }
-    return { html: html ?? `<pre>${escapeHTML(body)}</pre>`, data, body };
+    const { html } = renderMarkdown(body, {
+        path,
+        links: links?.vault ?? null,
+        data: notesVault?.() ?? null,
+        references,
+        today: today(),
+    });
+    return { html, data, body };
 }
 
 /** The part of a note under one heading (for ![[Note#Heading]]), or the whole body. */

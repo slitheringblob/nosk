@@ -2,7 +2,7 @@ import * as markedLib from 'marked';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CoreVault } from '../../js/vault/core.js';
 import { LinkIndex } from '../../js/vault/links.js';
-import { hasQuery, renderNote, useQueries } from '../../js/vault/render.js';
+import { hasQuery, renderNote, useCoreVault } from '../../js/vault/render.js';
 
 const files = [
     { path: 'Papers/Attention.md', kind: 'note', text: '---\nyear: 2017\nstatus: read\ntags: [paper]\n---\n' },
@@ -26,9 +26,9 @@ const render = (text) => {
 beforeAll(() => {
     window.marked = markedLib;
 });
-afterEach(() => useQueries(null));
+afterEach(() => useCoreVault(null));
 
-const use = () => useQueries((source, from) => vault.query(source, { from, today: '2026-12-27' }));
+const use = () => useCoreVault(() => vault);
 
 describe('query blocks', () => {
     it('finds query blocks', () => {
@@ -72,7 +72,7 @@ describe('query blocks', () => {
             'a query starts with TABLE, LIST or TASK',
         );
         expect(render('```dataview\nLIST FROM #nothing\n```\n').textContent).toContain('No results');
-        useQueries(null);
+        useCoreVault(null);
         expect(render('```dataview\nLIST\n```\n').querySelector('pre code')).not.toBeNull();
     });
 });

@@ -1,0 +1,1044 @@
+namespace nosk.render
+
+// A note's markdown to safe HTML, in three passes:
+//
+//  1. protect: Obsidian syntax that markdown doesn't know, or would mangle, becomes a
+//     placeholder: [[wikilinks]] and ![[embeds]], $math$ and $$blocks$$ (so "\\" stays "\\"),
+//     #tags, ==highlights==, %%comments%%, block ids, and [@citations]. Fenced code and code
+//     spans are left alone. Every line also gets a hard break, as in Obsidian.
+//  2. Blood's md renders the result as GFM, raw HTML included.
+//  3. rebuild: md's HTML is parsed (nosk.dom) and written out again: only allowed elements and
+//     attributes, every URL checked, vault links and images resolved, ```chart and ```query
+//     blocks filled in, placeholders replaced (in code and attributes, by their source text).
+//     Nothing from the note reaches the output unescaped.
+//
+// The client then adds what needs the DOM or the network (images, embeds, math, callouts).
+
+pub struct Options {
+    /// The note being rendered, for relative links and queries' "this note".
+    pub path: str = ""
+    pub today: str = ""
+    /// Append a References section when the note cites works.
+    pub references: bool = true
+    /// One line of markdown (a query cell): no paragraphs or other blocks.
+    pub inline: bool = false
+}
+
+pub struct Rendered {
+    pub html: str = ""
+    pub cited: bool = false
+}
+
+/// A placeholder's meaning: HTML to put in its place (`block` if it can't sit in a paragraph),
+/// or the start or end of a <mark>; `original` is its source, for code and attributes.
+priv struct Snip {
+    html: str = ""
+    block: bool = false
+    open: bool = false
+    close: bool = false
+    original: str = ""
+}
+
+priv struct Run {
+    opts: Options
+    has_data: bool = false
+    snips: Vec<Snip> = []
+    cited: bool = false
+}
+
+/// Render `src` (a note body, frontmatter already split off). `links` resolves [[links]] and
+/// relative hrefs; `data` (when `has_data`) is the vault of notes, for citations and queries.
+pub fn render(src: str, opts: Options, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault, has_data: bool) -> Rendered {
+    let run = Run { opts: opts.clone(), has_data }
+    let text = protect(src, mut run, links, mut data)
+    if opts.inline { text = inline_only(text) }
+    let html = md.to_html_with(text, md.Options { flavor: .Gfm, unsafe_html: true, heading_ids: false })
+    let out = rebuild(html, mut run, links, mut data)
+    if opts.inline { out = unwrap_paragraph(out) }
+    if run.cited && opts.references && !opts.inline && has_data { out.push(references(src, mut data)) }
+    Rendered { html: out, cited: run.cited }
+}
+
+// ---------------------------------------------------------------- placeholders
+
+priv fn token(k: u64) -> str { "\u{E000}$k\u{E001}" }
+
+/// The placeholder at byte `i` of `s`: (index, byte length).
+priv fn token_at(s: str, i: u64) -> Option<(u64, u64)> {
+    if i + 6 >= s.len() || s.byte(i) != 0xEE || s.byte(i + 1) != 0x80 || s.byte(i + 2) != 0x80 { return .None }
+    let j = i + 3
+    let k: u64 = 0
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) && j < i + 13 {
+        k = k * 10 + (s.byte(j) - '0').to_u64()
+        j += 1
+    }
+    if j == i + 3 || j + 2 >= s.len() || s.byte(j) != 0xEE || s.byte(j + 1) != 0x80 || s.byte(j + 2) != 0x81 { return .None }
+    .Some((k, j + 3 - i))
+}
+
+priv fn add(mut run: Run, move snip: Snip) -> str {
+    let k = run.snips.len()
+    run.snips.push(move snip)
+    token(k)
+}
+
+/// `s` with every placeholder put back as its source text.
+priv fn restore(s: str, run: Run) -> str {
+    if !s.contains("\u{E000}") { return s.clone() }
+    let out = std.text.with_capacity(s.len())
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if token_at(s, i) is .Some(t) {
+            out.push(s[seg..i])
+            if t.0 < run.snips.len() { out.push(run.snips[t.0].original) }
+            i += t.1
+            seg = i
+            continue
+        }
+        i += 1
+    }
+    out.push(s[seg..])
+    out
+}
+
+// ---------------------------------------------------------------- pass 1: protect
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn find(s: str, pat: str, from: u64) -> Option<u64> { nosk.dom.find_from(s, pat, from) }
+
+priv fn line_end(s: str, from: u64) -> u64 { find(s, "\n", from) ?? s.len() }
+
+priv fn protect(src: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) -> str {
+    let out = std.text.with_capacity(src.len() + src.len() / 8 + 16)
+    let n = src.len()
+    let i: u64 = 0
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    while i < n {
+        let end = line_end(src, i)
+        // The container prefix (indent and quote markers), then the line's content.
+        let p = i
+        while p < end && (is_blank(src.byte(p)) || src.byte(p) == '>') { p += 1 }
+        if fence != 0 {
+            let k = run_len(src, p, end, fence)
+            if k >= fence_len && src[p + k..end].trim().is_empty() { fence = 0 }
+            out.push(src[i..end])
+            out.push("\n")
+            i = end + 1
+            continue
+        }
+        let b = if p < end { src.byte(p) } else { 0 }
+        if b == '`' || b == '~' {
+            let k = run_len(src, p, end, b)
+            if k >= 3 && (b == '~' || !src[p + k..end].contains("`")) {
+                fence = b
+                fence_len = k
+                out.push(src[i..end])
+                out.push("\n")
+                i = end + 1
+                continue
+            }
+        }
+        // $$ display math, through the line with the closing $$.
+        if src[p..end].starts_with("$$$$") && !run.opts.inline {
+            if math_block(src, i, p, mut out, mut run) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        // %% a block comment %%, ending a line.
+        if src[p..end].starts_with("%%") {
+            if find(src, "%%", p + 2) is .Some(close) {
+                let close_end = line_end(src, close)
+                if src[close + 2..close_end].trim().is_empty() {
+                    i = close_end + 1
+                    continue
+                }
+            }
+        }
+        out.push(src[i..p])
+        let stop = inline_pass(src, p, mut out, mut run, links, mut data)
+        // A line break is a break, as in Obsidian (two spaces make markdown keep it).
+        let last = if stop > p { src.byte(stop - 1) } else { 0 }
+        if stop > p && last != '\\' && !run.opts.inline && !src[p..stop].trim().is_empty() { out.push("  ") }
+        if stop < n { out.push("\n") }
+        i = stop + 1
+    }
+    out
+}
+
+/// The length of the run of `c` at `at` (before `end`).
+priv fn run_len(s: str, at: u64, end: u64, c: u8) -> u64 {
+    let k = at
+    while k < end && s.byte(k) == c { k += 1 }
+    k - at
+}
+
+/// A $$ block starting at `p` (content start of the line at `start`): its placeholder on one
+/// line, keeping the line's prefix. Returns where the next line starts.
+priv fn math_block(src: str, start: u64, p: u64, mut out: str, mut run: Run) -> Option<u64> {
+    let close = find(src, "$$$$", p + 2) ?? return .None
+    let close_end = line_end(src, close)
+    if !src[close + 2..close_end].trim().is_empty() || close == p + 2 { return .None }
+    let quoted = src[start..p].contains(">")
+    let tex = ""
+    let first = true
+    let body = src[p + 2..close].clone()
+    for line in body.split("\n") {
+        if !first { tex.push("\n") }
+        first = false
+        // Lines inside a quote or callout carry its markers: drop them.
+        let k: u64 = 0
+        if quoted { while k < line.len() && (is_blank(line.byte(k)) || line.byte(k) == '>') { k += 1 } }
+        tex.push(line[k..])
+    }
+    let html = "<div class=\"math-block\" data-tex=\"${nosk.text.escape_html(tex.trim())}\"></div>"
+    out.push(src[start..p])
+    out.push(add(mut run, Snip { html, block: true, original: src[p..close + 2].clone() }))
+    out.push("\n")
+    .Some(close_end + 1)
+}
+
+/// Inline syntax from `from` to the end of its line (a %%comment%% may run past it). Copies
+/// the text to `out` with placeholders; returns where it stopped (a "\n" or the end).
+priv fn inline_pass(src: str, from: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) -> u64 {
+    let n = src.len()
+    let i = from
+    let seg = from
+    let end = line_end(src, from)
+    // Where an open ==highlight== ends (0: none open).
+    let mark_close: u64 = 0
+    while i < n && src.byte(i) != '\n' {
+        if mark_close > 0 && i >= mark_close {
+            out.push(src[seg..i])
+            out.push(add(mut run, Snip { close: true, original: "==" }))
+            i = if src[i..].starts_with("==") { i + 2 } else { i }
+            seg = i
+            mark_close = 0
+            continue
+        }
+        let b = src.byte(i)
+        if b == '\\' {
+            i += if i + 1 < end { 2 } else { 1 }
+            continue
+        }
+        if b == '`' {
+            // A code span: through the matching run of backticks on this line.
+            let k = run_len(src, i, end, '`')
+            let j = i + k
+            let found = false
+            while j < end {
+                if src.byte(j) == '`' {
+                    let m = run_len(src, j, end, '`')
+                    if m == k { found = true; j += m; break }
+                    j += m
+                    continue
+                }
+                j += 1
+            }
+            i = if found { j } else { i + k }
+            continue
+        }
+        if b == '<' && i + 1 < end && (std.text.is_ascii_alpha(src.byte(i + 1)) || src.byte(i + 1) == '/') {
+            // Scripts, styles and frames go, with what's in them.
+            if dropped_element_end(src, i) is .Some(stop) {
+                out.push(src[seg..i])
+                i = stop
+                seg = i
+                if stop > end { end = line_end(src, stop) }
+                continue
+            }
+            // Raw HTML or an autolink: its attributes and URL are left alone.
+            if find(src[..end], ">", i) is .Some(gt) { i = gt + 1; continue }
+        }
+        if b == ']' && i + 1 < end && src.byte(i + 1) == '(' {
+            // A link's destination: no tags or math in URLs.
+            i = link_dest_end(src, i + 1, end)
+            continue
+        }
+        if b == '%' && src[i..].starts_with("%%") {
+            if find(src, "%%", i + 2) is .Some(close) {
+                out.push(src[seg..i])
+                i = close + 2
+                seg = i
+                if close + 2 > end { end = line_end(src, close + 2) }
+                continue
+            }
+        }
+        if b == '$' {
+            if math_inline(src, i, end) is .Some(m) {
+                out.push(src[seg..i])
+                let cls = if m.2 { "math-block" } else { "math-inline" }
+                let html = "<span class=\"$cls\" data-tex=\"${nosk.text.escape_html(src[m.0..m.1])}\"></span>"
+                let stop = m.1 + if m.2 { 2 } else { 1 }
+                out.push(add(mut run, Snip { html, original: src[i..stop].clone() }))
+                i = stop
+                seg = i
+                continue
+            }
+        }
+        if b == '[' || (b == '!' && src[i..].starts_with("![[")) {
+            let open = if b == '!' { i + 1 } else { i }
+            if src[open..].starts_with("[[") {
+                let k = open + 2
+                while k < end && src.byte(k) != '[' && src.byte(k) != ']' { k += 1 }
+                if k > open + 2 && src[k..].starts_with("]]") {
+                    out.push(src[seg..i])
+                    let inner = src[open + 2..k].clone()
+                    let raw = inner.replace("\\|", "|")
+                    let snip = wikilink(raw, b == '!', run.opts.path, links)
+                    snip.original = src[i..k + 2].clone()
+                    out.push(add(mut run, move snip))
+                    i = k + 2
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if (b == '[' || b == '@') && run.has_data {
+            if cite_at(src, i, mut run, mut data) is .Some(c) {
+                out.push(src[seg..i])
+                out.push(add(mut run, Snip { html: c.1, original: src[i..c.0].clone() }))
+                i = c.0
+                seg = i
+                continue
+            }
+        }
+        if b == '=' && mark_close == 0 && src[i..].starts_with("==") {
+            if highlight_end(src, i, end) is .Some(close) {
+                out.push(src[seg..i])
+                out.push(add(mut run, Snip { open: true, original: "==" }))
+                mark_close = close
+                i += 2
+                seg = i
+                continue
+            }
+        }
+        if b == '#' && (i == from || is_blank(src.byte(i - 1)) || src.byte(i - 1) == '(') {
+            let len = nosk.note.tag_len(src, i + 1)
+            if len > 0 {
+                out.push(src[seg..i])
+                let tag = src[i + 1..i + 1 + len].clone()
+                let html = "<a class=\"tag\" href=\"#/tag/${encode_component(tag)}\">#${nosk.text.escape_html(tag)}</a>"
+                out.push(add(mut run, Snip { html, original: src[i..i + 1 + len].clone() }))
+                i += 1 + len
+                seg = i
+                continue
+            }
+        }
+        if b == ' ' && i + 2 < end && src.byte(i + 1) == '^' {
+            // " ^block-id" ending the line.
+            let k = i + 2
+            while k < end && (std.text.is_ascii_alnum(src.byte(k)) || src.byte(k) == '-') { k += 1 }
+            if k == end && k > i + 2 {
+                out.push(src[seg..i])
+                let id = src[i + 2..k].clone()
+                let html = "<span class=\"block-id\" data-block-id=\"${nosk.text.escape_html(id)}\"></span>"
+                out.push(add(mut run, Snip { html, original: src[i..k].clone() }))
+                i = k
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(src[seg..i])
+    if mark_close > 0 { out.push(add(mut run, Snip { close: true, original: "" })) }
+    i
+}
+
+/// Elements a note can't run or frame: they're removed, content and all.
+priv const DROPPED_RAW: [str; 12] = ["script", "style", "iframe", "textarea", "title", "xmp", "noembed", "noframes", "plaintext", "object", "embed", "noscript"]
+
+/// For a dropped element's start tag at `i`: where its end tag (or, if it has none, the start
+/// tag) ends.
+priv fn dropped_element_end(src: str, i: u64) -> Option<u64> {
+    let j = i + 1
+    while j < src.len() && std.text.is_ascii_alnum(src.byte(j)) { j += 1 }
+    let name = std.text.lower(src[i + 1..j])
+    if !has(DROPPED_RAW, name) { return .None }
+    let tag_end = (find(src, ">", j) ?? return .None) + 1
+    let close = nosk.dom.find_ci(src, "</$name", tag_end) ?? return .Some(tag_end)
+    let gt = find(src, ">", close) ?? return .Some(src.len())
+    .Some(gt + 1)
+}
+
+/// Past the ")" closing the link destination whose "(" is at `open`.
+priv fn link_dest_end(s: str, open: u64, end: u64) -> u64 {
+    let j = open + 1
+    if j < end && s.byte(j) == '<' {
+        let close = find(s[..end], ">", j) ?? return open + 1
+        j = close + 1
+    }
+    let depth: u64 = 1
+    while j < end {
+        let b = s.byte(j)
+        if b == '\\' { j += 2; continue }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    open + 1
+}
+
+/// $tex$ (or $$tex$$ inside a line) at `i`: (tex start, tex end, display).
+priv fn math_inline(s: str, i: u64, end: u64) -> Option<(u64, u64, bool)> {
+    if s[i..end].starts_with("$$$$") {
+        let close = find(s[..end], "$$$$", i + 2) ?? return .None
+        if s[i + 2..close].trim().is_empty() { return .None }
+        return .Some((i + 2, close, true))
+    }
+    // As Obsidian: no space after the opening $ or before the closing one, no digit after it.
+    if i + 2 >= end { return .None }
+    let first = s.byte(i + 1)
+    if is_blank(first) || first == '$' { return .None }
+    let close = find(s[..end], "$$", i + 1) ?? return .None
+    let last = s.byte(close - 1)
+    if is_blank(last) || last == '\\' { return .None }
+    if close + 1 < s.len() && std.text.is_ascii_digit(s.byte(close + 1)) { return .None }
+    .Some((i + 1, close, false))
+}
+
+/// Where the "==" closing a highlight opened at `i` is, on this line.
+priv fn highlight_end(s: str, i: u64, end: u64) -> Option<u64> {
+    if i + 2 >= end || is_blank(s.byte(i + 2)) || s.byte(i + 2) == '=' { return .None }
+    let j = i + 3
+    while j + 1 < end {
+        if s.byte(j) == '=' && s.byte(j + 1) == '=' && !is_blank(s.byte(j - 1)) { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+/// A citation at `i`: (end, HTML). Bracketed ones always count; a bare @key only when a note
+/// has that citekey (so emails and @handles stay text).
+priv fn cite_at(src: str, i: u64, mut run: Run, mut data: nosk.vault.Vault) -> Option<(u64, str)> {
+    if src.byte(i) == '[' && (i + 1 >= src.len() || src.byte(i + 1) == '[') { return .None }
+    let c = nosk.cite.citation_at(src, i) ?? return .None
+    let refs: Vec<nosk.cite.Ref> = []
+    for item in c.items { refs.push(nosk.cite.resolve(mut data, item.key)) }
+    if refs.is_empty() || (!c.bracketed && refs[0].path.is_empty()) { return .None }
+    run.cited = true
+    let html = "<span class=\"cite\">"
+    for p in nosk.cite.format(c, refs) {
+        if !p.path.is_empty() {
+            html.push("<a class=\"cite__work\" href=\"${nosk.text.escape_html(note_href(p.path, ""))}\" title=\"${nosk.text.escape_html(p.tip)}\">${nosk.text.escape_html(p.text)}</a>")
+        } else if p.missing {
+            html.push("<span class=\"cite__missing\" title=\"${nosk.text.escape_html(p.tip)}\">${nosk.text.escape_html(p.text)}</span>")
+        } else {
+            html.push(nosk.text.escape_html(p.text))
+        }
+    }
+    html.push("</span>")
+    .Some((c.end, html))
+}
+
+/// Text for a single line: markers that would start a block are escaped.
+priv fn inline_only(text: str) -> str {
+    let t = text.replace("\n", " ").trim().clone()
+    if t.is_empty() { return t }
+    let b = t.byte(0)
+    if b == '#' || b == '>' || b == '-' || b == '+' || b == '*' || b == '=' || b == '|' || b == '~' { return "\\$t" }
+    let d: u64 = 0
+    while d < t.len() && std.text.is_ascii_digit(t.byte(d)) { d += 1 }
+    if d > 0 && d < t.len() && (t.byte(d) == '.' || t.byte(d) == ')') { return "${t[..d]}\\${t[d..]}" }
+    t
+}
+
+priv fn unwrap_paragraph(html: str) -> str {
+    let h = html.trim()
+    if h.starts_with("<p>") && h.ends_with("</p>") && !h[3..h.len() - 4].contains("<p>") { return h[3..h.len() - 4].clone() }
+    h.clone()
+}
+
+// ---------------------------------------------------------------- links and files
+
+/// A path's kind, as the client's sync names it: note, text, image, pdf, config or file.
+pub fn kind_of(path: str) -> str {
+    if path == ".obsidian/app.json" || path == ".obsidian/daily-notes.json" || path == ".obsidian/templates.json" { return "config" }
+    let slash = (path.rfind("/") ?? 0)
+    let name = if path.contains("/") { path[slash + 1..] } else { path[..] }
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { return "file" }
+    let ext = std.text.lower(name[dot + 1..])
+    match ext {
+        "md" | "markdown" => "note"
+        "txt" | "json" | "canvas" | "base" | "excalidraw" | "csv" | "tsv" | "yml" | "yaml" | "css" | "js" | "html" | "xml" | "drawio" | "log" | "bib" => "text"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => "image"
+        "pdf" => "pdf"
+        _ => "file"
+    }
+}
+
+priv fn is_excalidraw(path: str) -> bool {
+    let p = std.text.lower(path)
+    p.ends_with(".excalidraw") || p.ends_with(".excalidraw.md")
+}
+
+/// encodeURIComponent.
+pub fn encode_component(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_byte(HEX.byte((b >> 4).to_u64()) & 127)
+            out.push_byte(HEX.byte((b & 15).to_u64()) & 127)
+        }
+    }
+    out
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// The app's route to a vault file, scrolled to a heading or block.
+pub fn note_href(path: str, fragment: str) -> str {
+    let h = "#/n/${encode_component(path)}"
+    if !fragment.is_empty() { h.push("?h=${encode_component(fragment)}") }
+    h
+}
+
+/// "Note#Heading|Alias": (target, fragment, has fragment, alias, has alias).
+priv fn split_target(raw: str) -> (str, str, bool, str, bool) {
+    let target = raw.clone()
+    let alias = ""
+    let has_alias = false
+    if find(target, "|", 0) is .Some(bar) {
+        alias = target[bar + 1..].trim().clone()
+        target = target[..bar].clone()
+        has_alias = true
+    }
+    let fragment = ""
+    let has_fragment = false
+    if find(target, "#", 0) is .Some(hash) {
+        fragment = target[hash + 1..].trim().clone()
+        target = target[..hash].clone()
+        has_fragment = true
+    }
+    (target.trim().clone(), fragment, has_fragment, alias, has_alias)
+}
+
+/// Obsidian's image size suffix: "caption|200" or "200x100": (alt, width, height).
+pub fn image_alias(raw: str) -> (str, str, str) {
+    let value = raw.trim().clone()
+    if value.is_empty() { return ("", "", "") }
+    let parts: Vec<str> = []
+    for p in value.split("|") { parts.push(p.trim().clone()) }
+    let last = parts[parts.len() - 1].clone()
+    let x = find(last, "x", 0) ?? last.len()
+    let w = last[..x].clone()
+    let h = if x < last.len() { last[x + 1..].clone() } else { "" }
+    if all_digits(w) && (x == last.len() || all_digits(h)) {
+        parts.truncate(parts.len() - 1)
+        return (std.text.join(parts, " | "), w, h)
+    }
+    (value, "", "")
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn size_attrs(w: str, h: str) -> str {
+    if w.is_empty() { return "" }
+    if h.is_empty() { " width=\"$w\"" } else { " width=\"$w\" height=\"$h\"" }
+}
+
+priv fn esc(s: str) -> str { nosk.text.escape_html(s) }
+
+priv fn excalidraw_html(path: str, alias: str) -> str {
+    let a = image_alias(alias)
+    let dims = ""
+    if !a.1.is_empty() { dims.push(" data-width=\"${a.1}\"") }
+    if !a.2.is_empty() { dims.push(" data-height=\"${a.2}\"") }
+    "<div class=\"excalidraw-embed\" data-excalidraw=\"${esc(path)}\"$dims></div>"
+}
+
+/// [[raw]] or ![[raw]] as HTML.
+priv fn wikilink(raw: str, embed: bool, from: str, links: nosk.links.LinkIndex) -> Snip {
+    let t = split_target(raw)
+    let target = t.0
+    let fragment = t.1
+    let alias = t.3
+    let label = if !alias.is_empty() && !embed { alias.clone() } else if !fragment.is_empty() && target.is_empty() { fragment.clone() } else {
+        let bar = find(raw, "|", 0) ?? raw.len()
+        raw[..bar].clone()
+    }
+    let resolved = links.resolve_wikilink(target, from) ?? {
+        let mark = if embed { "⧉ " } else { "" }
+        return Snip { html: "<a class=\"wikilink is-unresolved\" title=\"Not in this vault\">$mark${esc(label)}</a>" }
+    }
+    let kind = kind_of(resolved)
+    let path = esc(resolved)
+    if embed {
+        if is_excalidraw(resolved) { return Snip { html: excalidraw_html(resolved, alias), block: true } }
+        if kind == "image" {
+            let a = image_alias(alias)
+            let alt = if a.0.is_empty() { nosk.links.display_name(resolved) } else { a.0.clone() }
+            return Snip { html: "<img class=\"vault-img\" data-vault-src=\"$path\" alt=\"${esc(alt)}\"${size_attrs(a.1, a.2)}>" }
+        }
+        if kind == "note" { return Snip { html: "<div class=\"note-embed\" data-embed=\"$path\" data-fragment=\"${esc(fragment)}\"></div>", block: true } }
+        let lower = std.text.lower(resolved)
+        if lower.ends_with(".csv") || lower.ends_with(".tsv") { return Snip { html: "<div class=\"csv-embed\" data-csv=\"$path\"></div>", block: true } }
+        if kind == "pdf" && has_page(fragment) {
+            let a = image_alias(alias)
+            let dims = if a.1.is_empty() { "" } else { " data-width=\"${a.1}\"" }
+            return Snip { html: "<div class=\"pdf-embed\" data-pdf=\"$path\" data-fragment=\"${esc(fragment)}\"$dims></div>", block: true }
+        }
+    }
+    let href = esc(note_href(resolved, fragment))
+    let text = if embed { "⧉ ${esc(if alias.is_empty() { nosk.links.display_name(resolved) } else { alias.clone() })}" } else { esc(label) }
+    let cls = if kind == "note" { "wikilink" } else { "wikilink wikilink--file" }
+    Snip { html: "<a class=\"$cls\" href=\"$href\">$text</a>" }
+}
+
+/// "page=3" (alone or among &-separated parts).
+priv fn has_page(fragment: str) -> bool {
+    for part in fragment.split("&") {
+        if part.starts_with("page=") && part.len() > 5 && std.text.is_ascii_digit(part.byte(5)) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- pass 3: rebuild
+
+/// Elements kept (with allowed attributes); others are dropped but their content kept.
+priv const ALLOWED: [str; 72] = ["a", "abbr", "address", "article", "aside", "audio", "b", "bdi", "bdo", "big", "blockquote", "br", "caption", "center", "cite", "code", "col", "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure", "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "img", "input", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "pre", "q", "rp", "rt", "ruby", "s", "samp", "section", "small", "source", "span", "strike", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time"]
+priv const ALLOWED_MORE: [str; 8] = ["tr", "track", "tt", "u", "ul", "var", "video", "wbr"]
+
+/// Elements dropped with everything inside them.
+priv const DROPPED: [str; 24] = ["script", "style", "template", "noscript", "title", "textarea", "select", "option", "svg", "math", "iframe", "object", "embed", "applet", "frame", "frameset", "noembed", "noframes", "xmp", "plaintext", "head", "base", "link", "meta"]
+
+priv fn has(list: [str], s: str) -> bool { nosk.dom.has(list, s) }
+
+priv fn allowed(tag: str) -> bool { has(ALLOWED, tag) || has(ALLOWED_MORE, tag) }
+
+priv fn rebuild(html: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) -> str {
+    let nodes = nosk.dom.parse(html)
+    let out = std.text.with_capacity(html.len() + html.len() / 4)
+    children(nodes, 0, mut out, mut run, links, mut data, false)
+    out
+}
+
+priv fn children(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault, code: bool) {
+    let marks: u64 = 0
+    for c in nodes[id].children {
+        node(nodes, c, mut out, mut run, links, mut data, code, mut marks)
+    }
+    for _ in 0..marks { out.push("</mark>") }
+}
+
+priv fn node(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault, code: bool, mut marks: u64) {
+    let tag = nodes[id].tag.clone()
+    if tag.is_empty() {
+        text(nodes[id].text, mut out, run, code, mut marks)
+        return
+    }
+    if has(DROPPED, tag) { return }
+    if !allowed(tag) {
+        children(nodes, id, mut out, mut run, links, mut data, code)
+        return
+    }
+    match tag {
+        "a" => link(nodes, id, mut out, mut run, links, mut data, code)
+        "img" => image(nodes[id], mut out, run, links)
+        "input" => {
+            // Only task boxes.
+            if std.text.lower(nosk.dom.attr(nodes[id], "type")) == "checkbox" {
+                let checked = has_attr(nodes[id], "checked")
+                out.push(if checked { "<input type=\"checkbox\" disabled checked>" } else { "<input type=\"checkbox\" disabled>" })
+            }
+        }
+        "pre" => pre(nodes, id, mut out, mut run, links, mut data)
+        "p" => paragraph(nodes, id, mut out, mut run, links, mut data, code)
+        _ => {
+            out.push("<$tag")
+            attrs(nodes[id], mut out, run)
+            out.push(">")
+            if has(nosk.dom.VOID, tag) { return }
+            children(nodes, id, mut out, mut run, links, mut data, code || tag == "code")
+            out.push("</$tag>")
+        }
+    }
+}
+
+priv fn has_attr(n: nosk.dom.Node, name: str) -> bool {
+    for a in n.attrs { if a.0 == name { return true } }
+    false
+}
+
+/// Text, escaped; placeholders become their HTML (or, in code, their source).
+priv fn text(s: str, mut out: str, run: Run, code: bool, mut marks: u64) {
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0xEE {
+            if token_at(s, i) is .Some(t) {
+                nosk.text.push_escaped_text(mut out, s[seg..i])
+                i += t.1
+                seg = i
+                if t.0 >= run.snips.len() { continue }
+                let snip = run.snips[t.0]
+                if code {
+                    nosk.text.push_escaped_text(mut out, snip.original)
+                } else if snip.open {
+                    out.push("<mark>")
+                    marks += 1
+                } else if snip.close {
+                    if marks > 0 { out.push("</mark>"); marks -= 1 }
+                } else {
+                    out.push(snip.html)
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    nosk.text.push_escaped_text(mut out, s[seg..])
+}
+
+/// A paragraph; block placeholders in it (embeds, $$math$$) split it, so they don't sit in a <p>.
+priv fn paragraph(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault, code: bool) {
+    let buf = ""
+    let marks: u64 = 0
+    for c in nodes[id].children {
+        if !nodes[c].tag.is_empty() {
+            node(nodes, c, mut buf, mut run, links, mut data, code, mut marks)
+            continue
+        }
+        let s = nodes[c].text.clone()
+        let seg: u64 = 0
+        let i: u64 = 0
+        while i < s.len() {
+            if s.byte(i) == 0xEE {
+                if token_at(s, i) is .Some(t) {
+                    if t.0 < run.snips.len() && run.snips[t.0].block {
+                        text(s[seg..i], mut buf, run, code, mut marks)
+                        for _ in 0..marks { buf.push("</mark>") }
+                        marks = 0
+                        flush_paragraph(mut out, buf)
+                        buf = ""
+                        out.push(run.snips[t.0].html)
+                        i += t.1
+                        seg = i
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+        text(s[seg..], mut buf, run, code, mut marks)
+    }
+    for _ in 0..marks { buf.push("</mark>") }
+    flush_paragraph(mut out, buf)
+}
+
+/// `<p>buf</p>`, unless it holds nothing but line breaks.
+priv fn flush_paragraph(mut out: str, buf: str) {
+    let t = buf.replace("<br>", "").trim().clone()
+    if t.is_empty() { return }
+    let body = buf.trim().clone()
+    while body.starts_with("<br>") { body = body[4..].trim().clone() }
+    while body.ends_with("<br>") { body = body[..body.len() - 4].trim().clone() }
+    out.push("<p>")
+    out.push(body)
+    out.push("</p>")
+}
+
+/// Attributes an element keeps: presentational and data-* ones, never handlers or ids.
+priv fn attrs(n: nosk.dom.Node, mut out: str, run: Run) {
+    for a in n.attrs {
+        if !keep_attr(n.tag, a.0) { continue }
+        let value = restore(a.1, run)
+        if a.0 == "style" && !safe_style(value) { continue }
+        if a.0 == "cite" && !safe_url(value, false) { continue }
+        if (a.0 == "width" || a.0 == "height" || a.0 == "colspan" || a.0 == "rowspan" || a.0 == "start" || a.0 == "span") && !all_digits(value.trim()) { continue }
+        out.push(" ${a.0}=\"${esc(value)}\"")
+    }
+}
+
+priv fn keep_attr(tag: str, name: str) -> bool {
+    if name == "class" || name == "title" || name == "lang" || name == "dir" || name == "role" || name == "style" { return true }
+    if (name.starts_with("data-") || name.starts_with("aria-")) && name.len() > 5 {
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+        }
+        return true
+    }
+    match tag {
+        "td" | "th" => name == "align" || name == "colspan" || name == "rowspan"
+        "ol" => name == "start" || name == "reversed" || name == "type"
+        "li" => name == "value"
+        "details" => name == "open"
+        "time" => name == "datetime"
+        "col" | "colgroup" => name == "span"
+        "font" => name == "color" || name == "size" || name == "face"
+        "blockquote" | "q" | "del" | "ins" => name == "cite"
+        "video" | "audio" => name == "controls" || name == "loop" || name == "muted" || name == "preload" || name == "width" || name == "height"
+        "source" | "track" => name == "type" || name == "kind" || name == "label" || name == "srclang"
+        _ => false
+    }
+}
+
+/// CSS without ways out of the element (url(), expressions, imports, escapes).
+priv fn safe_style(v: str) -> bool {
+    let l = std.text.lower(v)
+    !(l.contains("url(") || l.contains("expression") || l.contains("@import") || l.contains("\\") || l.contains("javascript:") || l.contains("behavior") || l.contains("binding") || l.contains("<"))
+}
+
+/// The scheme of a URL as a browser reads it ("" for a relative one), lowercased.
+priv fn scheme_of(url: str) -> str {
+    // Browsers ignore whitespace and control characters in URLs, so they're skipped here too.
+    let scheme = ""
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 { continue }
+        if b == ':' { return if scheme.is_empty() { ":" } else { std.text.lower(scheme) } }
+        let ok = if scheme.is_empty() { std.text.is_ascii_alpha(b) } else { std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' }
+        if !ok { return "" }
+        scheme.push_byte(b & 127)
+    }
+    ""
+}
+
+/// A URL the app may follow: relative, or http(s), mailto, tel, zotero, obsidian; images
+/// (`image`) also take data:image/ of the common raster types.
+priv fn safe_url(url: str, image: bool) -> bool {
+    let s = scheme_of(url)
+    if s.is_empty() || s == "http" || s == "https" { return true }
+    if image {
+        if s != "data" { return false }
+        let l = std.text.lower(url.trim())
+        for t in ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp", "data:image/avif", "data:image/bmp"] {
+            if l.starts_with(t) { return true }
+        }
+        return false
+    }
+    s == "mailto" || s == "tel" || s == "zotero" || s == "obsidian"
+}
+
+priv fn decode_percent(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let h = hex(s.byte(i + 1))
+            let l = hex(s.byte(i + 2))
+            if h < 16 && l < 16 {
+                out.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out[..])
+}
+
+priv fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+priv fn link(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault, code: bool) {
+    let n = nodes[id]
+    let href = restore(nosk.dom.attr(n, "href"), run)
+    let open = "<a"
+    let keep_title = true
+    if href.is_empty() || !has_attr(n, "href") {
+        attrs(n, mut open, run)
+    } else if !scheme_of(href).is_empty() || href.starts_with("//") {
+        attrs(n, mut open, run)
+        if safe_url(href, false) || href.starts_with("//") {
+            open.push(" href=\"${esc(href.trim())}\"")
+            let s = scheme_of(href)
+            if s == "http" || s == "https" || href.starts_with("//") { open.push(" target=\"_blank\" rel=\"noopener noreferrer\"") }
+        }
+    } else if href.starts_with("#") {
+        attrs(n, mut open, run)
+        open.push(" href=\"${esc(href)}\"")
+    } else {
+        // A link to a vault file, relative to this note.
+        match links.resolve_href(href, run.opts.path) {
+            .Some(path) => {
+                let hash = find(href, "#", 0)
+                let fragment = match hash { .Some(h) => decode_percent(href[h + 1..]), .None => "" }
+                open.push(" class=\"wikilink\" href=\"${esc(note_href(path, fragment))}\"")
+            }
+            .None => {
+                open.push(" class=\"wikilink is-unresolved\" title=\"Not in this vault\"")
+                keep_title = false
+            }
+        }
+        if keep_title {
+            let title = nosk.dom.attr(n, "title")
+            if !title.is_empty() { open.push(" title=\"${esc(restore(title, run))}\"") }
+        }
+    }
+    out.push(open)
+    out.push(">")
+    children(nodes, id, mut out, mut run, links, mut data, code)
+    out.push("</a>")
+}
+
+priv fn image(n: nosk.dom.Node, mut out: str, run: Run, links: nosk.links.LinkIndex) {
+    let src = restore(nosk.dom.attr(n, "src"), run)
+    let alt_raw = restore(nosk.dom.attr(n, "alt"), run)
+    let title = restore(nosk.dom.attr(n, "title"), run)
+    let title_attr = if title.is_empty() { "" } else { " title=\"${esc(title)}\"" }
+    if src.is_empty() || !scheme_of(src).is_empty() || src.starts_with("//") {
+        out.push("<img")
+        if !src.is_empty() && (safe_url(src, true) || src.starts_with("//")) { out.push(" src=\"${esc(src.trim())}\"") }
+        attrs(n, mut out, run)
+        if !alt_raw.is_empty() { out.push(" alt=\"${esc(alt_raw)}\"") }
+        out.push(">")
+        return
+    }
+    let resolved = links.resolve_href(src, run.opts.path) ?? {
+        let shown = if alt_raw.is_empty() { src } else { alt_raw }
+        // markdown's ![alt](src) gives exactly src, alt (and title); anything else is raw HTML.
+        let from_markdown = n.attrs.len() >= 2 && n.attrs.len() <= 3 && n.attrs[0].0 == "src" && n.attrs[1].0 == "alt" && (n.attrs.len() == 2 || n.attrs[2].0 == "title")
+        if from_markdown {
+            out.push("<span class=\"wikilink is-unresolved\">⧉ ${esc(shown)}</span>")
+        } else {
+            out.push("<img class=\"vault-img is-missing\" alt=\"${esc(shown)} (not in this vault)\">")
+        }
+        return
+    }
+    if is_excalidraw(resolved) {
+        out.push(excalidraw_html(resolved, alt_raw))
+        return
+    }
+    let a = image_alias(alt_raw)
+    let w = if a.1.is_empty() && all_digits(nosk.dom.attr(n, "width")) { nosk.dom.attr(n, "width") } else { a.1.clone() }
+    let h = if a.1.is_empty() && all_digits(nosk.dom.attr(n, "height")) { nosk.dom.attr(n, "height") } else { a.2.clone() }
+    out.push("<img class=\"vault-img\" data-vault-src=\"${esc(resolved)}\" alt=\"${esc(a.0)}\"$title_attr${size_attrs(w, h)}>")
+}
+
+/// A code block: ```chart and ```query blocks become their placeholders, others stay code.
+priv fn pre(nodes: Vec<nosk.dom.Node>, id: u64, mut out: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) {
+    let code_id = for c in nodes[id].children {
+        if nodes[c].tag == "code" { break c }
+    } else {
+        0
+    }
+    if code_id != 0 {
+        let lang = ""
+        for cls in nosk.dom.attr(nodes[code_id], "class").split(" ") {
+            if cls.starts_with("language-") { lang = std.text.lower(cls[9..]); break }
+        }
+        if lang == "chart" || ((lang == "dataview" || lang == "query") && run.has_data) {
+            let source = ""
+            for c in nodes[code_id].children { if nodes[c].tag.is_empty() { source.push(nodes[c].text) } }
+            source = restore(source, run)
+            if source.ends_with("\n") { source = source[..source.len() - 1].clone() }
+            if lang == "chart" {
+                out.push("<div class=\"chart-block\" data-chart=\"${esc(source)}\"></div>")
+            } else {
+                out.push(query_html(source, mut run, links, mut data))
+            }
+            return
+        }
+    }
+    out.push("<pre")
+    attrs(nodes[id], mut out, run)
+    out.push(">")
+    children(nodes, id, mut out, mut run, links, mut data, true)
+    out.push("</pre>")
+}
+
+// ---------------------------------------------------------------- queries and references
+
+priv fn cell(md_text: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) -> str {
+    let opts = Options { path: run.opts.path.clone(), today: run.opts.today.clone(), references: false, inline: true }
+    let r = render(md_text, opts, links, mut data, run.has_data)
+    if r.cited { run.cited = true }
+    r.html
+}
+
+/// A query block's answer. Cells are markdown (links, tags), rendered inline.
+priv fn query_html(source: str, mut run: Run, links: nosk.links.LinkIndex, mut data: nosk.vault.Vault) -> str {
+    let ans = nosk.query.run(mut data, source, run.opts.path, run.opts.today)
+    if !ans.error.is_empty() { return "<div class=\"query query--error\"><span class=\"query__label\">query</span> ${esc(ans.error)}</div>" }
+    let count = ans.rows.len()
+    if count == 0 { return "<div class=\"query query--empty\">No results</div>" }
+    let footer = "<div class=\"query__count\">$count result${if count == 1 { "" } else { "s" }}</div>"
+    let out = "<div class=\"query\">"
+    if ans.kind == "table" {
+        out.push("<table class=\"query__table\"><thead><tr>")
+        for h in ans.headers { out.push("<th>${esc(h)}</th>") }
+        out.push("</tr></thead><tbody>")
+        for row in ans.rows {
+            out.push("<tr>")
+            for k in 1..row.len() { out.push("<td>${cell(row[k], mut run, links, mut data)}</td>") }
+            out.push("</tr>")
+        }
+        out.push("</tbody></table>")
+    } else if ans.kind == "list" {
+        out.push("<ul class=\"query__list\">")
+        for row in ans.rows { out.push("<li>${cell(if row.len() > 1 { row[1] } else { "" }, mut run, links, mut data)}</li>") }
+        out.push("</ul>")
+    } else {
+        // TASK: grouped by note, in the order they come; ticking one changes it in its note.
+        let done: Vec<bool> = []
+        for _ in 0..count { done.push(false) }
+        for r in 0..count {
+            if done[r] { continue }
+            let path = ans.rows[r][0].clone()
+            out.push("<div class=\"query__group\"><a class=\"wikilink\" href=\"${esc(note_href(path, ""))}\">${esc(nosk.links.display_name(path))}</a><ul class=\"query__tasks\">")
+            for k in r..count {
+                if done[k] || ans.rows[k][0] != path { continue }
+                done[k] = true
+                let row = ans.rows[k]
+                if row.len() < 4 { continue }
+                let ticked = row[2] != " "
+                out.push("<li class=\"query__task${if ticked { " is-done" } else { "" }}\"><input type=\"checkbox\" class=\"query__check\" data-task-path=\"${esc(path)}\" data-task-line=\"${esc(row[1])}\"${if ticked { " checked" } else { "" }}> ${cell(row[3], mut run, links, mut data)}</li>")
+            }
+            out.push("</ul></div>")
+        }
+    }
+    out.push(footer)
+    out.push("</div>")
+    out
+}
+
+/// The References section for the works `body` cites.
+priv fn references(body: str, mut data: nosk.vault.Vault) -> str {
+    let refs = nosk.cite.bibliography(mut data, body)
+    if refs.is_empty() { return "" }
+    let out = "<section class=\"references\"><h2 class=\"references__title\">References</h2><ol class=\"references__list\">"
+    for r in refs {
+        let text = nosk.cite.reference(r)
+        if r.path.is_empty() {
+            out.push("<li class=\"is-missing\">${esc(text)}</li>")
+            continue
+        }
+        // A trailing DOI, URL or arXiv id links out.
+        let space = text.rfind(" ") ?? text.len()
+        let tail = if space < text.len() { text[space + 1..].clone() } else { "" }
+        let linked = tail.starts_with("http://") || tail.starts_with("https://") || tail.starts_with("arXiv:")
+        let main = if linked { text[..space].trim_end().clone() } else { text.clone() }
+        out.push("<li id=\"ref-${esc(r.key)}\"><a class=\"references__work\" href=\"${esc(note_href(r.path, ""))}\">${esc(main)}</a>")
+        if linked {
+            let url = if tail.starts_with("arXiv:") { "https://arxiv.org/abs/${tail[6..]}" } else { tail.clone() }
+            out.push(" <a href=\"${esc(url)}\" target=\"_blank\" rel=\"noopener noreferrer\">${esc(tail)}</a>")
+        }
+        out.push("</li>")
+    }
+    out.push("</ol></section>")
+    out
+}

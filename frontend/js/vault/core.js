@@ -525,6 +525,23 @@ export const treeOrder = (paths) => core.fields('nosk_tree_order', [], [writeFie
 export const treeFilter = (paths, query, limit = 200) =>
     core.fields('nosk_tree_filter', [], [writeFields([query, ...paths])], [limit]).map(Number);
 
+/**
+ * A note body's markdown as safe HTML: { html, cited }. `links` is the CoreVault links resolve
+ * against; `data` the CoreVault of notes for citations and queries (either may be null).
+ */
+export function renderMarkdown(
+    body,
+    { links = null, data = null, path = '', today = '', references = true, inline = false } = {},
+) {
+    const flags = `${references ? 'r' : ''}${inline ? 'i' : ''}`;
+    const f = core.fields(
+        'nosk_render',
+        [links?.handle ?? 0n, data?.handle ?? 0n],
+        [writeFields([String(body ?? ''), path, today, flags])],
+    );
+    return { html: f[0] ?? '', cited: f[1] === '1' };
+}
+
 /** A web page as a note: { title, fileName, text, words }. */
 export function capturePage(html, url, today) {
     const [title = '', fileName = '', text = '', words = '0'] = core.fields(

@@ -6,7 +6,7 @@ import { highlightInline } from '../../js/vault/highlight.js';
 import { LinkIndex } from '../../js/vault/links.js';
 import { PaperLibrary } from '../../js/vault/papers.js';
 import { quoteWithLink } from '../../js/vault/pdf-annotations.js';
-import { noteHref, renderNote, useCitations } from '../../js/vault/render.js';
+import { noteHref, renderNote, useCoreVault } from '../../js/vault/render.js';
 import { VaultSearch } from '../../js/vault/search.js';
 import { Emitter } from '../../js/utils.js';
 
@@ -56,7 +56,7 @@ beforeAll(() => {
     window.marked = markedLib;
 });
 
-afterEach(() => useCitations(null));
+afterEach(() => useCoreVault(null));
 
 describe('citations in the core', () => {
     it('formats a bracketed citation with locators and several works', () => {
@@ -108,7 +108,7 @@ describe('citations in the core', () => {
 describe('rendering citations', () => {
     it('links each work and adds a References section', () => {
         const v = vault();
-        useCitations({ citeAt: (src) => v.citeAt(src), refs: (body) => v.citeRefs(body) });
+        useCoreVault(() => v);
         const root = render('Transformers [@vaswani2017attention, p. 3] beat RNNs. Also @he2016deep.\n');
         const cites = root.querySelectorAll('.cite');
         expect(cites).toHaveLength(2);
@@ -122,7 +122,7 @@ describe('rendering citations', () => {
 
     it('marks unknown keys, and leaves emails, code, links and wikilinks alone', () => {
         const v = vault();
-        useCitations({ citeAt: (src) => v.citeAt(src), refs: (body) => v.citeRefs(body) });
+        useCoreVault(() => v);
         const root = render('[@nobody] mail a@b.com `[@he2016deep]` [[Draft]] [x](@he2016deep)\n');
         expect(root.querySelector('.cite__missing').textContent).toBe('@nobody');
         expect(root.querySelectorAll('.cite')).toHaveLength(1);

@@ -22,6 +22,8 @@ graph of notes is built and laid out, and what paper a PDF is.
 | `templates.blood` | Templates: filling in a template for a new note (with `nosk-template`), inserting one (properties merged), the starter set |
 | `query.blood` | Dataview-style queries: lexer, parser, evaluator over properties, inline fields and `file.*`; TABLE, LIST and TASK answers |
 | `data.blood` | CSV/TSV tables (Blood's `csv` package), number detection, ```chart specs, SVG line/bar/scatter charts |
+| `render.blood` | Notes to safe HTML: Obsidian syntax protected, Blood's `md` for GFM, a sanitizing rebuild with links, embeds, citations, queries and charts resolved |
+| `dom.blood` | A tolerant HTML tree (used by capture and by the renderer's rebuild) |
 | `capture.blood` | Web capture: tolerant HTML tokenizer and tree, main-content pick, HTML to markdown, page properties, URL resolution |
 | `editing.blood` | Editor decisions (list continuation, line transforms, link under the caret) and the tree's natural order and filter |
 | `bibtex.blood` | BibTeX in and out: parsing (macros, `#`, months), LaTeX to Unicode, names, import as literature notes (deduped), export |

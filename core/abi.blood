@@ -619,6 +619,41 @@ pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- rendering
+
+/// A note body's markdown to safe HTML. `links_h` is the vault whose paths links resolve
+/// against (0: none); `data_h` the vault of notes for citations and queries (0, or the same
+/// handle, for none). Fields in: [body, path, today, flags] (flags: "r" references, "i" one
+/// line). Fields out: [html, cited ("1" or "")].
+@export("nosk_render")
+pub fn c_render(links_h: u64, data_h: u64, blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 4 { return BAD_UTF8 }
+    let opts = nosk.render.Options { path: a[1].clone(), today: a[2].clone(), references: a[3].contains("r"), inline: a[3].contains("i") }
+    let lv = if links_h == 0 { nosk.vault.Vault.new() } else {
+        let .Some(v) = std.hot.try_box_take<nosk.vault.Vault>(links_h) else { return BAD_HANDLE }
+        v
+    }
+    lv.ready()
+    let taken: Option<nosk.vault.Vault> = if data_h != 0 && data_h != links_h { std.hot.try_box_take<nosk.vault.Vault>(data_h) } else { .None }
+    let r = match taken {
+        .Some(dv) => {
+            let rendered = nosk.render.render(a[0], opts, lv.links(), mut dv, true)
+            std.hot.box_put<nosk.vault.Vault>(data_h, move dv)
+            rendered
+        }
+        .None => {
+            let none = nosk.vault.Vault.new()
+            nosk.render.render(a[0], opts, lv.links(), mut none, false)
+        }
+    }
+    if links_h != 0 { std.hot.box_put<nosk.vault.Vault>(links_h, move lv) }
+    let f = Fields.new()
+    f.str(r.html)
+    f.str(if r.cited { "1" } else { "" })
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- editor and tree
 
 /// What Enter does at the end of `line`: [kind ("", "insert" or "replace"), text].

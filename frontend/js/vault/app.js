@@ -35,7 +35,7 @@ import {
     templatesSettings,
 } from './templates.js';
 import { PaperLibrary } from './papers.js';
-import { hasQuery, hydrate, noteHref, noteTags, renderNote, useCitations, useQueries } from './render.js';
+import { hasQuery, hydrate, noteHref, noteTags, renderNote, useCoreVault } from './render.js';
 import { VaultSearch } from './search.js';
 import { VaultStore } from './store.js';
 import { VaultSync, kindOf, mimeOf } from './sync.js';
@@ -745,15 +745,8 @@ class VaultApp {
         this.search = new VaultSearch({ allFiles: () => this.sync.files() });
         this.graph?.stop();
         this.graph = new VaultGraph({ sync: this.sync, search: this.search });
-        // [@key] citations resolve against the core's copy of the vault.
-        useCitations({
-            citeAt: (src) => this.search.vault.citeAt(src),
-            refs: (body) => this.search.vault.citeRefs(body),
-        });
-        // ```dataview / ```query blocks run in the core too.
-        useQueries((source, from) =>
-            this.search.vault.query(source, { from, today: formatDate(new Date(), 'YYYY-MM-DD') }),
-        );
+        // [@key] citations and ```query blocks read the core's copy of the vault.
+        useCoreVault(() => this.search.vault);
         this.papers?.stop();
         this.papers = new PaperLibrary({
             sync: this.sync,

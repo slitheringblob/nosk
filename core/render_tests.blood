@@ -1,0 +1,106 @@
+namespace nosk.render_tests
+
+priv fn vault_of(paths: Vec<str>) -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    let files: Vec<nosk.vault.File> = []
+    for p in paths { files.push(nosk.vault.File { path: p.clone(), kind: .Other, text: "" }) }
+    v.load(move files)
+    v.ready()
+    v
+}
+
+priv fn html_of(src: str, paths: Vec<str>) -> str {
+    let v = vault_of(paths)
+    let none = nosk.vault.Vault.new()
+    nosk.render.render(src, nosk.render.Options { path: "Notes/Here.md" }, v.links(), mut none, false).html
+}
+
+test "obsidian syntax survives markdown" {
+    let h = html_of("See [[Plan]], [[Plan#Goals|the goals]] and [[Ghost]].", ["Projects/Plan.md"])
+    assert h.contains("<a class=\"wikilink\" href=\"#/n/Projects%2FPlan.md\">Plan</a>")
+    assert h.contains("<a class=\"wikilink\" href=\"#/n/Projects%2FPlan.md?h=Goals\">the goals</a>")
+    assert h.contains("<a class=\"wikilink is-unresolved\" title=\"Not in this vault\">Ghost</a>")
+    let m = html_of("Energy $$E = mc^2$$ and $$a*b*c$$.\n\n$$$$\n\\begin{matrix} a \\\\ b \\end{matrix}\n$$$$", [])
+    assert m.contains("data-tex=\"E = mc^2\"")
+    assert m.contains("data-tex=\"a*b*c\"")
+    assert m.contains("<div class=\"math-block\" data-tex=\"\\begin{matrix} a \\\\ b \\end{matrix}\"></div>")
+    let t = html_of("A ==bright **bold**== idea #idea/sub, not#this %%hidden%% end ^block-1", [])
+    assert t.contains("<mark>bright <strong>bold</strong></mark>")
+    assert t.contains("<a class=\"tag\" href=\"#/tag/idea%2Fsub\">#idea/sub</a>")
+    assert t.contains("not#this")
+    assert !t.contains("hidden")
+    assert t.contains("<span class=\"block-id\" data-block-id=\"block-1\"></span>")
+}
+
+test "code keeps its text" {
+    let h = html_of("`[[Plan]] $$x$$ #tag`\n\n```js\nlet a = [[b]] // ==no==\n```", ["Plan.md"])
+    assert h.contains("<code>[[Plan]] $$x$$ #tag</code>")
+    assert h.contains("<pre><code class=\"language-js\">let a = [[b]] // ==no==\n</code></pre>")
+}
+
+test "line breaks, tables and tasks render as in Obsidian" {
+    let h = html_of("one\ntwo\n\n| a | b |\n|---|---|\n| [[Plan\\|p]] | 2 |\n\n- [ ] open\n- [x] done", ["Plan.md"])
+    assert h.contains("<p>one<br>\ntwo</p>")
+    assert h.contains("<td><a class=\"wikilink\" href=\"#/n/Plan.md\">p</a></td>")
+    assert h.contains("<li><input type=\"checkbox\" disabled> open</li>")
+    assert h.contains("<li><input type=\"checkbox\" disabled checked> done</li>")
+}
+
+test "embeds and vault images" {
+    let paths: Vec<str> = ["Plan.md", "img/cat.png", "data.csv", "paper.pdf", "Board.excalidraw.md"]
+    let h = html_of("![[cat.png|Cat|200]]\n\n![[Plan#Goals]]\n\n![[data.csv]] ![[paper.pdf#page=3]]\n\n![[Board.excalidraw.md|400x300]]\n\n![a cat|120](img/cat.png) ![gone](none.png)", paths)
+    assert h.contains("<img class=\"vault-img\" data-vault-src=\"img/cat.png\" alt=\"Cat\" width=\"200\">")
+    assert h.contains("<div class=\"note-embed\" data-embed=\"Plan.md\" data-fragment=\"Goals\"></div>")
+    assert !h.contains("<p><div")
+    assert h.contains("<div class=\"csv-embed\" data-csv=\"data.csv\"></div>")
+    assert h.contains("<div class=\"pdf-embed\" data-pdf=\"paper.pdf\" data-fragment=\"page=3\"></div>")
+    assert h.contains("<div class=\"excalidraw-embed\" data-excalidraw=\"Board.excalidraw.md\" data-width=\"400\" data-height=\"300\"></div>")
+    assert h.contains("<img class=\"vault-img\" data-vault-src=\"img/cat.png\" alt=\"a cat\" width=\"120\">")
+    assert h.contains("<span class=\"wikilink is-unresolved\">⧉ gone</span>")
+}
+
+test "links: vault, outside and refused" {
+    let h = html_of("[plan](../Plan.md#Next%20steps) [site](https://ex.com) [mail](mailto:a@b.c) [bad](javascript:alert(1)) [lost](Nope.md)", ["Plan.md"])
+    assert h.contains("<a class=\"wikilink\" href=\"#/n/Plan.md?h=Next%20steps\">plan</a>")
+    assert h.contains("<a href=\"https://ex.com\" target=\"_blank\" rel=\"noopener noreferrer\">site</a>")
+    assert h.contains("<a href=\"mailto:a@b.c\">mail</a>")
+    assert h.contains("<a>bad</a>")
+    let u = html_of("[ü](ünïcode.md) [x](https://ex.com/ü)", [])
+    assert u.contains("<a class=\"wikilink is-unresolved\" title=\"Not in this vault\">ü</a>")
+    assert u.contains("href=\"https://ex.com/%C3%BC\"")
+    assert h.contains("<a class=\"wikilink is-unresolved\" title=\"Not in this vault\">lost</a>")
+}
+
+test "raw HTML is cleaned" {
+    let h = html_of("<span style=\"color:red\" onclick=\"x()\" id=\"app\">red</span> <img src=x onerror=alert(1)> <a href=\"java\tscript:alert(1)\">x</a>\n\n<script>alert(1)</script>\n\n<iframe src=\"https://ex.com\"></iframe><div class=\"box\" data-x=\"1\"><b>kept</b></div>\n\n<details open><summary>More</summary>inside</details>", [])
+    assert h.contains("<span style=\"color:red\">red</span>")
+    assert !h.contains("onclick")
+    assert !h.contains("onerror")
+    assert h.contains("<img class=\"vault-img is-missing\" alt=\"x (not in this vault)\">")
+    assert !h.contains("id=")
+    assert !h.contains("javascript")
+    assert !h.contains("script>")
+    assert !h.contains("iframe")
+    assert h.contains("<div class=\"box\" data-x=\"1\"><b>kept</b></div>")
+    assert h.contains("<details open=\"\"><summary>More</summary>inside</details>")
+}
+
+test "charts become placeholders and lines render inline" {
+    let h = html_of("```chart\nfile: data.csv\ntype: bar\n```", [])
+    assert h == "<div class=\"chart-block\" data-chart=\"file: data.csv\ntype: bar\"></div>\n"
+    let v = vault_of(["Plan.md"])
+    let none = nosk.vault.Vault.new()
+    let one = nosk.render.render("# not a heading [[Plan]]", nosk.render.Options { inline: true }, v.links(), mut none, false)
+    assert one.html == "# not a heading <a class=\"wikilink\" href=\"#/n/Plan.md\">Plan</a>"
+}
+
+test "file kinds and helpers" {
+    assert nosk.render.kind_of("a/b.md") == "note"
+    assert nosk.render.kind_of("x.PNG") == "image"
+    assert nosk.render.kind_of("data.csv") == "text"
+    assert nosk.render.kind_of(".obsidian/app.json") == "config"
+    assert nosk.render.kind_of("archive.zip") == "file"
+    assert nosk.render.encode_component("a b/ü?") == "a%20b%2F%C3%BC%3F"
+    assert nosk.render.image_alias("caption|320x180") == ("caption", "320", "180")
+    assert nosk.render.image_alias("just alt") == ("just alt", "", "")
+}

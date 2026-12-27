@@ -10,10 +10,8 @@ import { displayName } from './links.js';
 /** Rows the table draws at once; the filter narrows the rest. */
 const SHOWN = 1000;
 
-const sanitizeSvg = (svg) => {
-    const purify = globalThis.window?.DOMPurify;
-    return purify ? purify.sanitize(svg, { USE_PROFILES: { svg: true }, ADD_ATTR: ['data-tip'] }) : '';
-};
+// The core writes the SVG itself and escapes every label, so it goes in as it is.
+const sanitizeSvg = (svg) => svg;
 
 /** Compare two cells: numbers by value in number columns, text naturally, blanks last. */
 function compareCells(a, b, numeric) {

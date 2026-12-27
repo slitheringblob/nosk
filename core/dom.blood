@@ -1,0 +1,189 @@
+namespace nosk.dom
+
+// A small, tolerant HTML tree: web capture reads pages with it, and the renderer rebuilds
+// markdown's HTML through it to sanitize. Nothing here trusts the input: callers serialize the
+// tree themselves, escaping every text node and attribute.
+
+/// An element (`tag`), a text node (`tag` empty, decoded `text`) or the root ("#root").
+/// Raw-text elements (script, style...) keep their content in `text`.
+@derive(Show)
+pub struct Node {
+    pub tag: str
+    pub attrs: Vec<(str, str)> = []
+    pub text: str = ""
+    pub children: Vec<u64> = []
+    pub parent: u64 = 0
+}
+
+pub const VOID: [str; 15] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"]
+/// Elements whose content is raw text that never holds tags.
+pub const RAW: [str; 6] = ["script", "style", "textarea", "title", "noscript", "template"]
+/// Opening one of these closes an open <p>.
+pub const BLOCK: [str; 26] = ["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section", "table"]
+
+pub fn has(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+pub fn attr(n: Node, name: str) -> str {
+    for a in n.attrs { if a.0 == name { return a.1.clone() } }
+    ""
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' || b == ':' || b == '_'
+}
+
+/// Parse HTML into a tree; nodes[0] is the root. Tolerant: implied closes, stray end tags
+/// ignored, comments dropped, entities decoded.
+pub fn parse(src: str) -> Vec<Node> {
+    let nodes: Vec<Node> = [Node { tag: "#root" }]
+    let stack: Vec<u64> = [0]
+    let n = src.len()
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        if src.byte(i) != '<' || i + 1 >= n { i += 1; continue }
+        let next = src.byte(i + 1)
+        let is_tag = std.text.is_ascii_alpha(next) || next == '/' || next == '!' || next == '?'
+        if !is_tag { i += 1; continue }
+        // Text before the tag.
+        if i > text_start { add_text(mut nodes, stack, src[text_start..i].clone()) }
+        if next == '!' || next == '?' {
+            // Comment, doctype or processing instruction: skip it.
+            let end = if src[i..].starts_with("<!--") { (find_from(src, "-->", i + 4) ?? n) + 3 } else { (find_from(src, ">", i) ?? n) + 1 }
+            i = std.num.min(end, n)
+            text_start = i
+            continue
+        }
+        let closing = next == '/'
+        let j = if closing { i + 2 } else { i + 1 }
+        let name_start = j
+        while j < n && is_name_byte(src.byte(j)) { j += 1 }
+        let name = std.text.lower(src[name_start..j])
+        // Attributes up to '>' (quotes respected).
+        let attrs: Vec<(str, str)> = []
+        let self_closing = false
+        while j < n && src.byte(j) != '>' {
+            let b = src.byte(j)
+            if b == '/' { self_closing = true; j += 1; continue }
+            if std.text.is_ascii_space(b) { j += 1; continue }
+            self_closing = false
+            let a_start = j
+            while j < n && !std.text.is_ascii_space(src.byte(j)) && src.byte(j) != '=' && src.byte(j) != '>' && !(src.byte(j) == '/' && j + 1 < n && src.byte(j + 1) == '>') { j += 1 }
+            let a_name = std.text.lower(src[a_start..j])
+            while j < n && std.text.is_ascii_space(src.byte(j)) { j += 1 }
+            let value = ""
+            if j < n && src.byte(j) == '=' {
+                j += 1
+                while j < n && std.text.is_ascii_space(src.byte(j)) { j += 1 }
+                if j < n && (src.byte(j) == '"' || src.byte(j) == '\'') {
+                    let q = src.byte(j)
+                    let v_start = j + 1
+                    j = v_start
+                    while j < n && src.byte(j) != q { j += 1 }
+                    value = src[v_start..std.num.min(j, n)].clone()
+                    if j < n { j += 1 }
+                } else {
+                    let v_start = j
+                    while j < n && !std.text.is_ascii_space(src.byte(j)) && src.byte(j) != '>' { j += 1 }
+                    value = src[v_start..j].clone()
+                }
+            }
+            if !a_name.is_empty() { attrs.push((a_name, html.decode_entities_in(value, html.DecodeContext.Attribute))) }
+        }
+        i = std.num.min(j + 1, n)
+        text_start = i
+        if name.is_empty() { continue }
+        if closing {
+            close(mut stack, nodes, name)
+            continue
+        }
+        // Implied closes.
+        if has(BLOCK, name) { close_p(mut stack, nodes) }
+        if name == "li" { close_until(mut stack, nodes, "li", ["ul", "ol"]) }
+        if name == "dt" || name == "dd" { close_until(mut stack, nodes, "dd", ["dl"]); close_until(mut stack, nodes, "dt", ["dl"]) }
+        if name == "tr" { close_until(mut stack, nodes, "tr", ["table"]) }
+        if name == "td" || name == "th" { close_until(mut stack, nodes, "td", ["tr", "table"]); close_until(mut stack, nodes, "th", ["tr", "table"]) }
+        if name == "option" { close_until(mut stack, nodes, "option", ["select"]) }
+        let id = nodes.len()
+        let parent = stack[stack.len() - 1]
+        nodes.push(Node { tag: name.clone(), attrs, parent })
+        nodes[parent].children.push(id)
+        if has(RAW, name) {
+            // Everything up to </name> is its text.
+            let end_tag = "</$name"
+            let end = find_ci(src, end_tag, i) ?? n
+            nodes[id].text = src[i..end].clone()
+            let gt = find_from(src, ">", end) ?? n
+            i = std.num.min(gt + 1, n)
+            text_start = i
+            continue
+        }
+        if !has(VOID, name) && !self_closing { stack.push(id) }
+    }
+    if n > text_start { add_text(mut nodes, stack, src[text_start..n].clone()) }
+    nodes
+}
+
+pub fn find_from(s: str, pat: str, from: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    .Some(s.find_from(pat, from) catch { std.NotFound => return .None })
+}
+
+/// Case-insensitive find of an ASCII pattern.
+pub fn find_ci(s: str, pat: str, from: u64) -> Option<u64> {
+    let m = pat.len()
+    if m == 0 || s.len() < m { return .None }
+    let i = from
+    while i + m <= s.len() {
+        let ok = for k in 0..m {
+            let a = s.byte(i + k)
+            let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+            if la != pat.byte(k) { break false }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn add_text(mut nodes: Vec<Node>, stack: Vec<u64>, raw: str) {
+    let parent = stack[stack.len() - 1]
+    let id = nodes.len()
+    nodes.push(Node { tag: "", text: html.decode_entities(raw), parent })
+    nodes[parent].children.push(id)
+}
+
+/// Close the nearest open `name`, and everything opened inside it.
+priv fn close(mut stack: Vec<u64>, nodes: Vec<Node>, name: str) {
+    let k = stack.len()
+    while k > 1 {
+        k -= 1
+        if nodes[stack[k]].tag == name {
+            stack.truncate(k)
+            return
+        }
+    }
+}
+
+priv fn close_p(mut stack: Vec<u64>, nodes: Vec<Node>) {
+    close_until(mut stack, nodes, "p", ["div", "section", "article", "main", "td", "th", "li", "blockquote", "body"])
+}
+
+/// Close an open `name` unless one of `walls` is opened after it.
+priv fn close_until(mut stack: Vec<u64>, nodes: Vec<Node>, name: str, walls: [str]) {
+    let k = stack.len()
+    while k > 1 {
+        k -= 1
+        let tag = nodes[stack[k]].tag.clone()
+        if tag == name {
+            stack.truncate(k)
+            return
+        }
+        if has(walls, tag) { return }
+    }
+}

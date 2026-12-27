@@ -99,20 +99,25 @@ export class Palette {
             );
             list.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' });
         };
+        // True from a keystroke until the list shows its results, so Enter never picks from a
+        // list that's still for the previous text.
+        let stale = false;
         const refresh = async () => {
             const seq = ++this.seq;
             const results = await source(input.value.trim());
             if (seq !== this.seq || !this.element) return;
             items = results;
             index = 0;
+            stale = false;
             draw();
         };
         let timer;
         input.addEventListener('input', () => {
+            stale = true;
             clearTimeout(timer);
             timer = setTimeout(refresh, debounceMs);
         });
-        input.addEventListener('keydown', (event) => {
+        input.addEventListener('keydown', async (event) => {
             if (event.key === 'ArrowDown') {
                 event.preventDefault();
                 index = Math.min(items.length - 1, index + 1);
@@ -121,9 +126,13 @@ export class Palette {
                 event.preventDefault();
                 index = Math.max(0, index - 1);
                 draw();
-            } else if (event.key === 'Enter' && items[index]) {
+            } else if (event.key === 'Enter') {
                 event.preventDefault();
-                run(items[index]);
+                if (stale) {
+                    clearTimeout(timer);
+                    await refresh();
+                }
+                if (items[index]) run(items[index]);
             } else if (event.key === 'Escape') {
                 event.preventDefault();
                 this.close();
