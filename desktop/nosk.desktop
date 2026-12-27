@@ -8,5 +8,9 @@ Icon=nosk
 Terminal=false
 Categories=Office;Utility;
 Keywords=notes;markdown;obsidian;wiki;research;zettelkasten;
-StartupWMClass=nosk
+# The dock matches nosk's window to this entry by the app id Chrome gives an --app window on
+# Wayland: chrome-<host>_<path>-<profile>, from the launch URL http://127.0.0.1:PORT/open and
+# the profile nosk makes ("Default"). On X11 the window's class is "nosk" (--class), which
+# matches this file's name. Change the launch URL and this must change with it.
+StartupWMClass=chrome-127.0.0.1__open-Default
 StartupNotify=true

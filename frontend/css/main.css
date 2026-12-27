@@ -131,7 +131,9 @@ kbd {
     background: var(--surface);
     min-width: 20px;
     height: 20px;
-    font-family: var(--mono);
+    /* Keys in a sans face: in the mono one, O reads as D or 0 at this size. */
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Ubuntu, Cantarell, Roboto, sans-serif;
+    font-weight: 600;
     color: var(--txt-2);
     white-space: nowrap;
     display: inline-flex;

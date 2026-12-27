@@ -247,6 +247,8 @@ priv fn run() -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError,
     std.sys.Fs.write(marker, std.bytes.of_str(std.json.encode(Running { pid: std.sys.Process.pid().to_u64(), port })))?
     defer { std.sys.Fs.remove(marker) ?? () }
 
+    // Keep 127.0.0.1 and /open (here and above): Chrome names the window after them on Wayland,
+    // and nosk.desktop (StartupWMClass) names it the same way, or the dock shows a generic icon.
     let url = "http://127.0.0.1:${port}/open?key=${token}"
     let shown = state.root.clone()
     let shared = std.sync.Shared.new_mutex(move state)

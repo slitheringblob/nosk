@@ -768,6 +768,8 @@ class VaultApp {
     }
 
     bindUI() {
+        // "⌘" is for Macs; everywhere else the hint says Ctrl.
+        this.markShortcuts(document);
         this.bound = true;
         this.tree = new VaultTree({
             list: $('tree'),
@@ -816,10 +818,10 @@ class VaultApp {
                 this.editor?.flush();
                 this.excalidraw?.flush();
                 this.syncNow();
-            } else if (event.altKey && key === 'n') {
+            } else if (event.altKey && (key === 'n' || event.code === 'KeyN')) {
                 event.preventDefault();
                 this.newNote();
-            } else if (event.altKey && key === 'd') {
+            } else if (event.altKey && (key === 'd' || event.code === 'KeyD')) {
                 event.preventDefault();
                 this.openToday();
             } else if (event.altKey && (key === 'g' || event.code === 'KeyG')) {
