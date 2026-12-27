@@ -49,6 +49,15 @@ test "backlinks come from wikilinks and markdown links" {
     assert hits[0].0 == "Home.md" && hits[1].0 == "Projects/Ideas/idea 2.md"
 }
 
+test "a wikilink in a property is a backlink too" {
+    let v = sample()
+    v.set("Standup.md", .Note, "---\nnosk-template: \"[[Projects/Plan]]\"\nrelated:\n  - \"[[Home]]\"\n---\nbody\n")
+    let hits = backlinks(mut v, "Projects/Plan.md")
+    assert hits.len() == 3
+    assert hits.any { h => h.0 == "Standup.md" }
+    assert backlinks(mut v, "Home.md").any { h => h.0 == "Standup.md" }
+}
+
 test "snippets escape HTML and mark every term" {
     assert mark_terms("a <b> & B", ["b"]) == "a &lt;<mark>b</mark>&gt; &amp; <mark>B</mark>"
     assert squash_space("a \n\t b") == "a b"

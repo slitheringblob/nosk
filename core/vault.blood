@@ -62,11 +62,29 @@ pub fn Doc.from_note(path: str, text: str) -> Doc {
         name,
         lower_path: std.text.lower(path),
         lower_body: std.text.lower(split.body),
-        links: nosk.links.outgoing_links(split.body),
+        links: links_of(split),
         citekey: citekey_of(split.props),
         body: split.body,
         tags,
     }
+}
+
+/// A note's links: its body's, then [[wikilinks]] in its properties (`pdf: "[[paper.pdf]]"`,
+/// `nosk-template: "[[Templates/Meeting]]"`), which Obsidian counts as links too.
+priv fn links_of(split: nosk.note.Split) -> Vec<nosk.links.Outgoing> {
+    let out = nosk.links.outgoing_links(split.body)
+    let values = ""
+    for v in split.props.values {
+        match v {
+            .Text(t) => { values.push(t); values.push("\n") }
+            .List(items) => for t in items { values.push(t); values.push("\n") }
+        }
+    }
+    if !values.contains("[[") { return out }
+    for link in nosk.links.outgoing_links(values) {
+        if link.kind is .Wiki { out.push(link.clone()) }
+    }
+    out
 }
 
 /// A `citekey` property's value, without an "@" in front.

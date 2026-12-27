@@ -561,6 +561,40 @@ pub fn c_apply_template(body: [u8], year: u32, month: u32, day: u32, weekday: u3
     finish(std.bytes.of_str(nosk.daily.apply_template(t, date(year, month, day, weekday, hour, minute), ti, fm)), mut out)
 }
 
+/// A new note from a template. Fields in: [template text, title, date format, template link].
+@export("nosk_template_new")
+pub fn c_template_new(blob: [u8], year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 4 { return BAD_UTF8 }
+    let d = date(year, month, day, weekday, hour, minute)
+    finish(std.bytes.of_str(nosk.templates.new_note(a[0], d, a[1], a[2], a[3])), mut out)
+}
+
+/// Inserting a template into a note. Fields in: [note, template, title, date format]. Fields
+/// out: [old header length in bytes, new header, body to insert].
+@export("nosk_template_insert")
+pub fn c_template_insert(blob: [u8], year: u32, month: u32, day: u32, weekday: u32, hour: u32, minute: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 4 { return BAD_UTF8 }
+    let ins = nosk.templates.insert(a[0], a[1], date(year, month, day, weekday, hour, minute), a[2], a[3])
+    let f = Fields.new()
+    f.u64(ins.header_end)
+    f.str(ins.header)
+    f.str(ins.body)
+    finish(f.buf.view_of(), mut out)
+}
+
+/// The starter templates: fields [file name, text] each.
+@export("nosk_template_starters")
+pub fn c_template_starters(mut out: [u8]) -> i64 {
+    let f = Fields.new()
+    for pair in nosk.templates.starters() {
+        f.str(pair.0)
+        f.str(pair.1)
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- graph layout
 
 /// Little-endian u32s.

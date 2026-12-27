@@ -23,6 +23,14 @@ import { Palette } from './palette.js';
 import { withSidecarMoves } from './pdf-annotations.js';
 import { PdfView } from './pdf-view.js';
 import { papersSettings, readPapersSettings, showPapers } from './papers-view.js';
+import {
+    addStarters,
+    insertIntoEditor,
+    listTemplates,
+    noteFromTemplate,
+    templateConfig,
+    templatesSettings,
+} from './templates.js';
 import { PaperLibrary } from './papers.js';
 import { hydrate, noteHref, noteTags, renderNote, useCitations } from './render.js';
 import { VaultSearch } from './search.js';
@@ -835,6 +843,9 @@ class VaultApp {
             } else if (event.altKey && (key === 'p' || event.code === 'KeyP')) {
                 event.preventDefault();
                 location.hash = '#/papers';
+            } else if (event.altKey && (key === 't' || event.code === 'KeyT')) {
+                event.preventDefault();
+                this.newFromTemplate();
             } else if (event.altKey && (key === 'l' || event.code === 'KeyL')) {
                 event.preventDefault();
                 this.graph?.toggleLocal();
@@ -1261,6 +1272,115 @@ class VaultApp {
         return [
             { icon: '⌘', label: 'papers', kind: 'command', hint: 'Alt+P', run: () => (location.hash = '#/papers') },
         ];
+    }
+
+    templateCommands(query) {
+        const q = String(query || '')
+            .trim()
+            .toLowerCase();
+        if (q.length < 2 || !['template', 'new from template', 'insert template'].some((w) => w.startsWith(q)))
+            return [];
+        const out = [
+            {
+                icon: '⌘',
+                label: 'new note from template',
+                kind: 'command',
+                hint: 'Alt+T',
+                run: () => this.newFromTemplate(),
+            },
+        ];
+        if (this.editor && this.editorPath)
+            out.push({ icon: '⌘', label: 'insert template', kind: 'command', run: () => this.insertTemplate() });
+        return out;
+    }
+
+    /**
+     * Pick a template in the palette; `onPick({ path, name, text, config })` runs with the choice.
+     * With no templates yet, it offers to add the starter set, then asks again.
+     */
+    async pickTemplate(placeholder, onPick) {
+        const config = await templateConfig({ sync: this.sync, store: this.store });
+        const templates = listTemplates(this.files, config.folder);
+        this.palette.open({
+            anchor: $('main'),
+            placeholder,
+            sigil: '+',
+            source: async (query) => {
+                const q = query.trim().toLowerCase();
+                const items = templates
+                    .filter((t) => !q || t.name.toLowerCase().includes(q))
+                    .map((t) => ({
+                        icon: '⎘',
+                        label: t.name,
+                        snippet: config.folder,
+                        run: async () => onPick({ ...t, text: (await this.sync.text(t.path)) ?? '', config }),
+                    }));
+                if (!templates.length)
+                    items.push({
+                        icon: '+',
+                        label: `Add starter templates to ${config.folder}/`,
+                        snippet: 'research question, experiment, literature note, meeting, weekly review',
+                        run: async () => {
+                            const have = new Set(this.files.map((f) => f.path));
+                            const written = await addStarters({
+                                sync: this.sync,
+                                folder: config.folder,
+                                exists: (path) => have.has(path),
+                            });
+                            await this.reloadFiles();
+                            toast(`Added ${written.length} templates to ${config.folder}/`, { type: 'success' });
+                            this.pickTemplate(placeholder, onPick);
+                        },
+                    });
+                return items;
+            },
+        });
+    }
+
+    /** Alt+T: pick a template, name the note, and open it, in the folder New note would use. */
+    newFromTemplate() {
+        return this.pickTemplate('New note from template…', async (template) => {
+            const name = await promptDialog(`New note from ${template.name}`, {
+                label: 'name (use / for folders)',
+                value: '',
+                confirmLabel: 'Create',
+            });
+            if (!name || !name.trim()) return;
+            let path;
+            try {
+                path = notePathFrom(name.includes('/') ? name : `${this.newNoteFolder()}${name}`);
+            } catch (error) {
+                toast(error.message, { type: 'error' });
+                return;
+            }
+            path = this.freePath(path);
+            const text = noteFromTemplate(template.text, {
+                templatePath: template.path,
+                title: displayName(path),
+                dateFormat: template.config.dateFormat,
+            });
+            await this.sync.saveLocal(path, text);
+            await this.reloadFiles();
+            this.editNext = path;
+            location.hash = noteHref(path);
+        });
+    }
+
+    /** Insert a template at the editor's cursor; its properties merge into the note's. */
+    insertTemplate() {
+        const editor = this.editor;
+        const path = this.editorPath;
+        if (!editor || !path) {
+            toast('Open a note to insert a template into it.', { type: 'info' });
+            return;
+        }
+        return this.pickTemplate('Insert template…', (template) => {
+            if (this.editor !== editor) return;
+            insertIntoEditor(editor, template.text, {
+                title: displayName(path),
+                dateFormat: template.config.dateFormat,
+            });
+        });
     }
 
     /** "open note" / "make note" for the PDF on screen. */
@@ -1867,6 +1987,7 @@ class VaultApp {
             },
             suggest: (query) => this.linkSuggestions(query, path),
             suggestCite: (query) => this.citeSuggestions(query),
+            onTemplate: () => this.insertTemplate(),
             onSave: () => this.syncNow(),
             onOpenLink: (link) => this.openLinkFromEditor(link, path),
             onUploadImages: (files) => this.uploadImagesForNote(path, files),
@@ -2233,16 +2354,18 @@ class VaultApp {
         for (let n = 1; ; n += 1) if (!this.exists(`${stem} ${n}.md`)) return `${stem} ${n}.md`;
     }
 
-    async newNote(inFolder = null) {
+    /** The folder a new note goes in: the folder on screen, else the open note's. */
+    newNoteFolder() {
         const route = parseRoute(location.hash);
-        const folder =
-            typeof inFolder === 'string'
-                ? inFolder
-                : route.name === 'folder'
-                  ? `${route.path}/`
-                  : this.current?.path?.includes('/')
-                    ? this.current.path.slice(0, this.current.path.lastIndexOf('/') + 1)
-                    : '';
+        return route.name === 'folder'
+            ? `${route.path}/`
+            : this.current?.path?.includes('/')
+              ? this.current.path.slice(0, this.current.path.lastIndexOf('/') + 1)
+              : '';
+    }
+
+    async newNote(inFolder = null) {
+        const folder = typeof inFolder === 'string' ? inFolder : this.newNoteFolder();
         const path = this.freePath(`${folder}Untitled.md`);
         // Held back from GitHub until it has a name or some text; dropped if left empty.
         this.sync.hold(path);
@@ -2561,6 +2684,7 @@ class VaultApp {
                 return [
                     ...(this.graph?.commands(query) ?? []),
                     ...this.paperCommands(query),
+                    ...this.templateCommands(query),
                     ...files.map((file) => ({
                         icon: file.kind === 'note' ? '·' : '◇',
                         label: displayName(file.path),
@@ -2820,6 +2944,7 @@ class VaultApp {
                 preview,
                 el('div', { className: 'modal__actions modal__actions--start' }, saveDaily),
                 ...(await papersSettings({ store: this.store, local })),
+                ...(await templatesSettings({ store: this.store })),
                 el('div', { className: 'section-label eyebrow' }, 'open notes in'),
                 el('div', { className: 'segmented' }, ...openInButtons),
                 el('div', { className: 'section-label eyebrow' }, 'theme'),

@@ -1,0 +1,51 @@
+namespace nosk.templates_tests
+
+priv fn day() -> nosk.daily.Date {
+    nosk.daily.Date { year: 2026, month: 12, day: 27, weekday: 0, hour: 9, minute: 5 }
+}
+
+test "a new note fills in variables and links its template" {
+    let t = "---\ntags: [meeting]\ndate: {{date}}\n---\n# {{title}}\n\nat {{time}}\n"
+    let note = nosk.templates.new_note(t, day(), "Standup", "YYYY-MM-DD", "Templates/Meeting")
+    assert note == "---\ntags: [meeting]\ndate: 2026-12-27\nnosk-template: \"[[Templates/Meeting]]\"\n---\n# Standup\n\nat 09:05\n"
+}
+
+test "a template without properties gets a block for the link" {
+    let note = nosk.templates.new_note("# {{title}}\n", day(), "Idea", "", "Templates/Idea")
+    assert note == "---\nnosk-template: \"[[Templates/Idea]]\"\n---\n# Idea\n"
+    assert nosk.templates.new_note("# {{title}}\n", day(), "Idea", "", "") == "# Idea\n"
+}
+
+test "a template that sets nosk-template itself keeps it" {
+    let t = "---\nnosk-template: custom\n---\nbody\n"
+    assert nosk.templates.new_note(t, day(), "x", "", "Templates/T") == t
+}
+
+test "inserting merges only the properties the note lacks, list items and all" {
+    let note = "---\ntags: [mine]\nstatus: draft\n---\n# Note\n\ntext\n"
+    let t = "---\ntags: [meeting]\nattendees:\n  - Ana\n  - Bo\ndate: {{date}}\n---\n## Agenda {{date:D MMM}}\n"
+    let ins = nosk.templates.insert(note, t, day(), "Note", "YYYY-MM-DD")
+    assert ins.header_end == "---\ntags: [mine]\nstatus: draft\n---\n".len()
+    assert ins.header == "---\ntags: [mine]\nstatus: draft\nattendees:\n  - Ana\n  - Bo\ndate: 2026-12-27\n---\n"
+    assert ins.body == "## Agenda 27 Dec\n"
+}
+
+test "inserting into a note without properties adds a block only when there are some" {
+    let plain = nosk.templates.insert("text\n", "- [ ] {{title}}\n", day(), "Plan", "")
+    assert plain.header_end == 0
+    assert plain.header == ""
+    assert plain.body == "- [ ] Plan\n"
+    let props = nosk.templates.insert("text\n", "---\ntags: [x]\n---\nbody\n", day(), "Plan", "")
+    assert props.header == "---\ntags: [x]\n---\n"
+    assert props.body == "body\n"
+}
+
+test "starter templates fill in cleanly" {
+    let all = nosk.templates.starters()
+    assert all.len() == 5
+    for pair in all {
+        let note = nosk.templates.new_note(pair.1, day(), "T", "YYYY-MM-DD", "Templates/x")
+        assert !note.contains("{{")
+        assert nosk.note.split_frontmatter(note).has_frontmatter
+    }
+}

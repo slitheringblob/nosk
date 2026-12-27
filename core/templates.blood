@@ -1,0 +1,106 @@
+namespace nosk.templates
+
+// Templates: notes in the templates folder whose {{date}}, {{time}} and {{title}} are filled in
+// (nosk.daily.apply_template, Obsidian's syntax) when a note is made from one or one is inserted
+// into a note. Properties merge: a template's frontmatter keys the note lacks are added.
+
+/// A note's top-level frontmatter entries: keys, and each entry's raw lines (with its list items
+/// or indented continuation lines).
+priv struct Entries {
+    keys: Vec<str> = []
+    blocks: Vec<str> = []
+}
+
+priv fn entries_of(text: str) -> Entries {
+    let out = Entries {}
+    let split = nosk.note.split_frontmatter(text)
+    if !split.has_frontmatter { return out }
+    let start = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    let end = closing_line(text, split.body_at)
+    if end <= start { return out }
+    let inner = text[start..end].clone()
+    for raw in inner.split("\n") {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if line.len() == 0 { continue }
+        let b = line.byte(0)
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if b != ' ' && b != '\t' && b != '-' && b != '#' && colon < line.len() {
+            out.keys.push(line[..colon].trim().clone())
+            out.blocks.push("$line\n")
+        } else if out.blocks.len() > 0 {
+            let last = out.blocks.len() - 1
+            out.blocks[last] = "${out.blocks[last]}$line\n"
+        }
+    }
+    out
+}
+
+/// Where the closing `---` line of a frontmatter block ending at `body_at` starts.
+priv fn closing_line(text: str, body_at: u64) -> u64 {
+    let k = body_at
+    while k > 0 && (text.byte(k - 1) == '\n' || text.byte(k - 1) == '\r') { k -= 1 }
+    while k > 0 && (text.byte(k - 1) == ' ' || text.byte(k - 1) == '\t') { k -= 1 }
+    if k >= 3 { k - 3 } else { 0 }
+}
+
+/// `note`'s frontmatter with `extra`'s entries whose keys it lacks added at its end (a new block
+/// when it has none). Returns the new header and the byte length of the old one.
+priv fn merged_header(note: str, extra: Entries) -> (str, u64) {
+    let split = nosk.note.split_frontmatter(note)
+    let have = entries_of(note)
+    let add = ""
+    let added: Vec<str> = []
+    for i in 0..extra.keys.len() {
+        if !have.keys.contains(extra.keys[i]) && !added.contains(extra.keys[i]) {
+            add.push(extra.blocks[i])
+            added.push(extra.keys[i].clone())
+        }
+    }
+    if !split.has_frontmatter {
+        if add.is_empty() { return ("", 0) }
+        return ("---\n$add---\n", 0)
+    }
+    let close = closing_line(note, split.body_at)
+    let head = note[..close].clone()
+    let sep = if head.ends_with("\n") { "" } else { "\n" }
+    ("$head$sep$add${note[close..split.body_at]}", split.body_at)
+}
+
+/// A new note from `template`: variables filled in, and a `nosk-template` property linking the
+/// template (unless `link` is empty or the template sets one).
+pub fn new_note(template: str, date: nosk.daily.Date, title: str, format: str, link: str) -> str {
+    let filled = nosk.daily.apply_template(template, date, title, format)
+    if link.is_empty() { return filled }
+    let extra = Entries {}
+    extra.keys.push("nosk-template")
+    extra.blocks.push("nosk-template: \"[[$link]]\"\n")
+    let (header, old) = merged_header(filled, extra)
+    "$header${filled[old..]}"
+}
+
+/// What inserting `template` into `note` changes: the note's header (its first `header_end`
+/// bytes) becomes `header`, with the template's properties the note lacked; `body` (the
+/// template's text, filled in, without its frontmatter) goes in at the cursor.
+pub struct Insert {
+    pub header_end: u64
+    pub header: str
+    pub body: str
+}
+
+pub fn insert(note: str, template: str, date: nosk.daily.Date, title: str, format: str) -> Insert {
+    let filled = nosk.daily.apply_template(template, date, title, format)
+    let split = nosk.note.split_frontmatter(filled)
+    let (header, old) = merged_header(note, entries_of(filled))
+    Insert { header_end: old, header, body: split.body }
+}
+
+/// Templates nosk offers to add to an empty templates folder: (file name, text).
+pub fn starters() -> Vec<(str, str)> {
+    [
+        ("Research question.md", "---\ntags: [question]\nstatus: open\ncreated: {{date}}\n---\n# {{title}}\n\n## Why it matters\n\n## What I know so far\n\n## Sources\n\n## Next steps\n- [ ] \n"),
+        ("Experiment.md", "---\ntags: [experiment]\nstatus: planned\ndate: {{date}}\n---\n# {{title}}\n\n## Hypothesis\n\n## Setup\n\n## Results\n\n## What it means\n\n## Follow-ups\n- [ ] \n"),
+        ("Literature note.md", "---\ntitle: \"{{title}}\"\nauthors: []\nyear:\ncitekey:\nstatus: unread\ntags: [paper]\nadded: {{date}}\n---\n# {{title}}\n\n## Summary\n\n## Key claims\n\n## Methods\n\n## Notes\n\n## Quotes\n"),
+        ("Meeting.md", "---\ntags: [meeting]\ndate: {{date}}\nattendees: []\n---\n# {{title}}\n\n## Agenda\n\n## Notes\n\n## Decisions\n\n## Action items\n- [ ] \n"),
+        ("Weekly review.md", "---\ntags: [review]\ndate: {{date}}\n---\n# Week of {{date:MMMM D, YYYY}}\n\n## Done\n\n## Learned\n\n## Stuck on\n\n## Next week\n- [ ] \n"),
+    ]
+}

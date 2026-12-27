@@ -99,6 +99,11 @@ cd frontend && npm run vendor                                             # refr
   `app.js`) and appends a References section; `showFile` loads the core vault first when the
   note has an `@`. A bare `@word` is a citation only when a note has that citekey. BibTeX
   import/export is `importBibtex`/`bibtex` on `CoreVault`, driven from the Papers view.
+- **Templates** (`templates.js`, core `templates.blood`): the folder is Settings →
+  `templatesFolder`, else `.obsidian/templates.json`, else `Templates`. The core fills variables
+  (`daily.apply_template`) and merges frontmatter (`templateNote`, `templateInsert`); a note made
+  from a template gets `nosk-template: "[[path]]"`. Wikilinks in properties count as links
+  (`vault.blood` `links_of`), so backlinks and the graph see them.
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

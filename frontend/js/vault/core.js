@@ -460,6 +460,30 @@ export function detectDaily(paths, { folder = '', format = '', template = '' } =
 }
 export const dailyPath = (date, { folder = '', format }) =>
     core.text('nosk_daily_path', dateArgs(date), [folder || '', format || 'YYYY-MM-DD']);
+/** A new note from a template: variables filled in, `nosk-template` linking `link` (if given). */
+export function templateNote(template, { date = new Date(), title = '', format = '', link = '' } = {}) {
+    return (
+        core.text('nosk_template_new', [], [writeFields([template, title, format, link])], dateArgs(date)) ?? template
+    );
+}
+
+/**
+ * Inserting a template into a note: the note's header (its first `headerBytes` UTF-8 bytes)
+ * becomes `header` (with the template's properties it lacked); `body` goes in at the cursor.
+ */
+export function templateInsert(note, template, { date = new Date(), title = '', format = '' } = {}) {
+    const f = core.fields('nosk_template_insert', [], [writeFields([note, template, title, format])], dateArgs(date));
+    return { headerBytes: Number(f[0] ?? 0), header: f[1] ?? '', body: f[2] ?? '' };
+}
+
+/** Templates nosk can add to an empty templates folder: [{ name, text }]. */
+export function templateStarters() {
+    const f = core.fields('nosk_template_starters', [], []);
+    const out = [];
+    for (let i = 0; i < f.length; i += 2) out.push({ name: f[i], text: f[i + 1] });
+    return out;
+}
+
 export const applyTemplate = (text, { date, title, format = 'YYYY-MM-DD' }) =>
     decoder.decode(
         core.withArgs([String(text || ''), String(title ?? ''), format || 'YYYY-MM-DD'], (tp, tl, ip, il, fp, fl) =>

@@ -124,6 +124,7 @@ export class NoteEditor {
      * onChange(text): called (debounced) as the user types.
      * suggest(query): returns [{ label, detail, insert }] for [[link suggestions.
      * suggestCite(query): the same for @citations (insert is the citekey).
+     * onTemplate(): the toolbar's "insert template" button.
      * onSave(): Ctrl/Cmd+S.
      * onOpenLink(link): Ctrl/Cmd+click on a link; link is { wikilink } or { href }.
      * onUploadImages(files): called with File[] on paste, drag-drop, or toolbar image button;
@@ -134,6 +135,7 @@ export class NoteEditor {
         onChange,
         suggest,
         suggestCite = null,
+        onTemplate = null,
         onSave,
         onOpenLink = null,
         onUploadImages = null,
@@ -143,6 +145,7 @@ export class NoteEditor {
         this.onChange = onChange;
         this.suggest = suggest;
         this.suggestCite = suggestCite;
+        this.onTemplate = onTemplate;
         this.onSave = onSave;
         this.onOpenLink = onOpenLink;
         this.onUploadImages = onUploadImages;
@@ -663,6 +666,7 @@ export class NoteEditor {
             button('☐', 'Task (Ctrl/⌘+Enter)', () => this.toggleTask()),
             button('[[', 'Link to a note', () => this.insertLink()),
             this.onUploadImages ? button('▣', 'Insert image (or paste/drop)', () => this.pickImages()) : null,
+            this.onTemplate ? button('⎘', 'Insert template', () => this.onTemplate()) : null,
             button('⇥', 'Indent', () => this.indent(false)),
             button('⇤', 'Outdent', () => this.indent(true)),
         );

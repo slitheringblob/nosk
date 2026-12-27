@@ -37,6 +37,12 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   `[@vaswani2017attention]`. Reading view shows "(Vaswani et al., 2017)", linked to the paper's
   note, and ends the note with its References. Import a Zotero or Google Scholar `.bib`, export
   `references.bib` for LaTeX or pandoc.
+- **Start from a template.** `Alt+T` makes a note from any note in `Templates/` (or the folder
+  Obsidian's Templates plugin uses), filling in `{{title}}`, `{{date}}` and `{{time}}`; the editor's
+  ⎘ button inserts one at the cursor and merges its properties into the note's. With no templates
+  yet, nosk offers a starter set: research question, experiment, literature note, meeting, weekly
+  review. A note made from a template links it (`nosk-template`), so the template's backlinks list
+  every note made from it.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,

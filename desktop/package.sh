@@ -13,7 +13,10 @@ DIST="$HERE/dist"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/nosk-package.XXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT
 
-echo "building nosk $VERSION"
+# Each build gets a newer package version (0.1.0+202612271446), so installing it over an older
+# build upgrades instead of apt saying "already the newest version".
+BUILD=$(date -u +%Y%m%d%H%M)
+echo "building nosk $VERSION+$BUILD"
 (cd "$HERE" && blood build . --release -o build/nosk)
 mkdir -p "$DIST"
 
@@ -34,7 +37,7 @@ mkdir -p "$DEB/DEBIAN"
 SIZE=$(du -sk "$DEB/usr" | cut -f1)
 cat > "$DEB/DEBIAN/control" <<EOF
 Package: nosk
-Version: $VERSION
+Version: $VERSION+$BUILD
 Architecture: amd64
 Maintainer: nosk <noreply@nosk.invalid>
 Installed-Size: $SIZE
