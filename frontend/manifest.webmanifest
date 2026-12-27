@@ -1,7 +1,7 @@
 {
     "name": "nosk",
     "short_name": "nosk",
-    "description": "Your Obsidian vault on every device, straight from GitHub.",
+    "description": "Read and edit your markdown notes in any browser, straight from GitHub.",
     "start_url": "./index.html",
     "scope": "./",
     "display": "standalone",
