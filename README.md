@@ -55,6 +55,8 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   shows what changed since each one, and restores any of them as a new edit. In git mode and on
   GitHub the versions are commits; in a local folder nosk keeps its own copy each time you save
   over a note (at most every 10 minutes, the newest 100), outside the vault.
+- **Attach anything.** Paste or drop files on a note, or use the editor's ▣ button: images and
+  CSV tables show inline, PDFs and other files become links, and a dropped paper joins Papers.
 - **Capture the web (desktop).** `Alt+W` saves an article from a link as a markdown note in
   `Clippings/`, with its title, author, date, site and source as properties and the page's
   menus, sidebars and comments left out. Images stay links to the site.
@@ -224,8 +226,9 @@ nosk ~/notes
 
 ## What's next
 
-- **Templates**: start a note from your own templates folder.
-- **History**: browse and restore any earlier version of a note from git.
+The roadmap is built. Next is deciding whether the interface itself moves to Blood (its `ui.web`
+renderer) once that handles text input well on phones; until then the screen is plain HTML and
+JS on top of the Blood core.
 
 ## Run it yourself
 

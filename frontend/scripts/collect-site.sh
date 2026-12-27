@@ -8,5 +8,5 @@ FRONTEND=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$DEST/js"
 cd "$FRONTEND"
 cp -r index.html sw.js manifest.webmanifest nosk.wasm assets css lib "$DEST/"
-cp js/theme-boot.js js/markdown.js js/sanitize.js js/sidebar-layout.js js/theme.js js/ui.js js/utils.js "$DEST/js/"
+cp js/theme-boot.js js/markdown.js js/sidebar-layout.js js/theme.js js/ui.js js/utils.js "$DEST/js/"
 cp -r js/vault "$DEST/js/vault"

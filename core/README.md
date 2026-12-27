@@ -72,20 +72,20 @@ Measured in Node against the JS originals:
 Done:
 
 1. Links, merge, daily notes, frontmatter and tags, search (notes and the text of papers, with
-   page numbers), highlighting, the graph view, paper ingest.
+   page numbers), highlighting, the graph view, paper ingest, citations and BibTeX, templates,
+   queries, CSV and charts, history diffs, web capture, QR codes.
+2. **Rendering:** markdown to HTML with Blood's `md` package plus nosk's Obsidian extensions,
+   rebuilt from an allowlist. marked and DOMPurify are gone.
+3. **Tree and editor:** tree order and filter, list continuation, task/heading/list/indent
+   transforms, the link under the caret.
+4. **Sync planning:** what a pull fetches, rebasing pending edits with `merge3`, conflict-copy
+   names, commit messages, rewriting links on moves. JS keeps only `fetch` and IndexedDB.
 
 Next:
 
-2. **Rendering:** markdown to HTML with Blood's `md` package plus nosk's Obsidian extensions
-   (wikilinks, embeds, callouts, highlights, comments, math, custom task states). This replaces
-   marked and DOMPurify: the HTML is safe by construction.
-3. **Tree:** folder tree, natural sort, filter. `displayName` and `parseLinkTarget` move into
-   Blood here; they stay in JS until then because the tree and renderer call them in hot loops.
-4. **Sync planning:** which blobs to fetch, the pending overlay, rebasing with `merge3`,
-   rewriting links on moves, conflict-copy names. JS keeps only `fetch` and IndexedDB.
-5. **Editor helpers:** list continuation, task toggling, link-at-cursor.
-6. **Shell:** keep a thin DOM host, or move the UI to Blood's `ui.web` once its text input works
-   well on phones.
+5. **Shell:** keep a thin DOM host, or move the UI to Blood's `ui.web` once its text input works
+   well on phones. `displayName` and `parseLinkTarget` stay in JS for the tree's and hydrate's
+   hot loops; they move if the shell does.
 
 The desktop app (`desktop/`) is Blood too: a native program that serves this same app and a file
 API for a vault on disk, in local-folder or git mode. See `desktop/README.md`.
