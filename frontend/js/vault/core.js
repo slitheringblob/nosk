@@ -542,6 +542,80 @@ export function renderMarkdown(
     return { html: f[0] ?? '', cited: f[1] === '1' };
 }
 
+// ---------------------------------------------------------------- sync decisions
+
+/** note | text | image | pdf | config | file */
+export const kindOf = (path) => core.text('nosk_kind_of', [], [String(path ?? '')]);
+
+/** Files a device syncs: everything outside dot-folders, plus the settings nosk reads. */
+export const isTracked = (path) => core.number('nosk_is_tracked', [], [String(path ?? '')]) === 1;
+
+/**
+ * What a pull downloads: remote [{ path, sha, size }] against local rows [{ path, sha, text }].
+ * Returns { tracked: [{ index, kind, fetch: 'keep' | 'text' | 'list' }], removed: [path] }.
+ */
+export function planPull(remote, local, eagerLimit) {
+    const fields = [String(eagerLimit), String(remote.length)];
+    for (const f of remote) fields.push(f.path, f.sha, String(f.size ?? 0));
+    for (const f of local) fields.push(f.path, f.sha ?? '', f.text !== undefined && f.text !== null ? '1' : '');
+    const f = core.fields('nosk_plan_pull', [], [writeFields(fields)]);
+    const n = Number(f[0] ?? 0);
+    const fetch = { k: 'keep', t: 'text', l: 'list' };
+    const tracked = [];
+    for (let i = 0; i < n; i++)
+        tracked.push({ index: Number(f[1 + i * 3]), kind: f[2 + i * 3], fetch: fetch[f[3 + i * 3]] });
+    return { tracked, removed: f.slice(1 + n * 3) };
+}
+
+/**
+ * A pending edit moved onto GitHub's version (`theirsSha` null when the file is gone). Returns
+ * { step: 'same' | 'drop' | 'put' | 'rebase', text, baseSha, baseText, merged, conflict, copy,
+ * copyText }.
+ */
+export function rebaseEdit(edit, theirsSha, theirsText, stamp) {
+    const f = core.fields(
+        'nosk_rebase',
+        [],
+        [
+            writeFields([
+                edit.path,
+                edit.text ?? '',
+                edit.text === null ? '1' : '',
+                edit.baseSha ?? '',
+                edit.baseText ?? '',
+                edit.blobSha ?? '',
+                theirsSha ?? '',
+                theirsText ?? '',
+                stamp,
+            ]),
+        ],
+    );
+    const [step, text, baseSha, baseText, merged, conflict, copy, copyText] = f;
+    return { step, text, baseSha: baseSha || null, baseText, merged: merged === '1', conflict, copy, copyText };
+}
+
+/** "Folder/Note (conflict 2026-11-21 14.05).md" for a stamp like "2026-11-21 14.05". */
+export const conflictPathAt = (path, stamp) => core.text('nosk_conflict_path', [], [path, stamp]);
+
+/** Commit message for [{ path, movedFrom, exists }] additions and deleted paths. */
+export function commitMessageOf(additions, deletions) {
+    const fields = [String(additions.length)];
+    for (const a of additions) fields.push(a.path, a.movedFrom ?? '', a.exists ? '1' : '');
+    fields.push(...deletions);
+    return core.text('nosk_commit_message', [], [writeFields(fields)]);
+}
+
+/**
+ * A note's text with links fixed after files moved (core/moves.blood), or null when nothing
+ * changed. `before`/`after`: CoreVaults with the paths before and after; `moves`: Map old → new.
+ */
+export function rewriteMovedLinks(text, notePath, newPath, before, after, moves) {
+    const fields = [text, notePath, newPath];
+    for (const [from, to] of moves) fields.push(from, to);
+    const f = core.fields('nosk_rewrite_links', [before.handle, after.handle], [writeFields(fields)]);
+    return f.length ? f[0] : null;
+}
+
 /** A web page as a note: { title, fileName, text, words }. */
 export function capturePage(html, url, today) {
     const [title = '', fileName = '', text = '', words = '0'] = core.fields(

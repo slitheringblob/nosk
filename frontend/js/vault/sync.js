@@ -6,7 +6,15 @@
 // branch is still where we last saw it; if Obsidian pushed first, pull, merge, and try again.
 // Pull, push and local edits run one at a time, so they never see each other half-done.
 import { GitHubError, OfflineError } from './github.js';
-import { gitBlobSha, merge3 } from './merge.js';
+import {
+    commitMessageOf,
+    conflictPathAt,
+    isTracked as coreTracked,
+    kindOf as coreKind,
+    planPull,
+    rebaseEdit,
+} from './core.js';
+import { gitBlobSha } from './merge.js';
 import { Emitter } from '../utils.js';
 
 const NOTE_EXT = new Set(['md', 'markdown']);
@@ -38,8 +46,6 @@ const IMAGE_TYPES = {
     bmp: 'image/bmp',
     svg: 'image/svg+xml',
 };
-// Obsidian settings nosk reads (daily notes, templates). The rest of .obsidian is ignored.
-const CONFIG_FILES = new Set(['.obsidian/app.json', '.obsidian/daily-notes.json', '.obsidian/templates.json']);
 // Larger text files are downloaded when opened instead of on every pull.
 const EAGER_TEXT_LIMIT = 2 * 1024 * 1024;
 const TEXT_BATCH = 50;
@@ -53,16 +59,8 @@ export const extOf = (path) => {
     return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 };
 
-/** note | text | image | pdf | config | file */
-export function kindOf(path) {
-    if (CONFIG_FILES.has(path)) return 'config';
-    const ext = extOf(path);
-    if (NOTE_EXT.has(ext)) return 'note';
-    if (TEXT_EXT.has(ext)) return 'text';
-    if (IMAGE_TYPES[ext]) return 'image';
-    if (ext === 'pdf') return 'pdf';
-    return 'file';
-}
+/** note | text | image | pdf | config | file (the core decides). */
+export const kindOf = (path) => coreKind(path);
 
 export function mimeOf(path) {
     const ext = extOf(path);
@@ -73,9 +71,8 @@ export function mimeOf(path) {
 }
 
 /** Hidden paths (.obsidian, .git*, .trash) are skipped, apart from the settings nosk reads. */
-export function isTracked(path) {
-    return CONFIG_FILES.has(path) || !path.split('/').some((part) => part.startsWith('.'));
-}
+/** Files a device syncs: everything outside dot-folders, plus the settings nosk reads. */
+export const isTracked = (path) => coreTracked(path);
 
 function bufferToBase64(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -85,38 +82,25 @@ function bufferToBase64(buffer) {
 }
 
 export const hasText = (kind) => kind === 'note' || kind === 'text' || kind === 'config';
-const eager = (file) => hasText(file.kind) && file.size <= EAGER_TEXT_LIMIT;
 const decoder = new TextDecoder('utf-8');
 
 const dirOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '');
 
-/** "Folder/Note (conflict 2026-11-21 14.05).md" next to the original. */
-export function conflictPath(path, date = new Date()) {
+/** The time a conflict copy is named with: "2026-11-21 14.05", local time. */
+export function conflictStamp(date = new Date()) {
     const pad = (n) => String(n).padStart(2, '0');
-    const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}.${pad(date.getMinutes())}`;
-    const name = path.slice(dirOf(path).length);
-    const dot = name.lastIndexOf('.');
-    const stem = dot > 0 ? name.slice(0, dot) : name;
-    const ext = dot > 0 ? name.slice(dot) : '';
-    return `${dirOf(path)}${stem} (conflict ${stamp})${ext}`;
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}.${pad(date.getMinutes())}`;
 }
 
-/** Commit message for a set of additions and deletions. */
-export function commitMessage(additions, deletions, existing) {
-    const moved = new Set(
-        additions.filter((a) => a.movedFrom && deletions.includes(a.movedFrom)).map((a) => a.movedFrom),
+/** "Folder/Note (conflict 2026-11-21 14.05).md" next to the original. */
+export const conflictPath = (path, date = new Date()) => conflictPathAt(path, conflictStamp(date));
+
+/** Commit message for a set of additions and deletions (`existing`: what GitHub has). */
+export const commitMessage = (additions, deletions, existing) =>
+    commitMessageOf(
+        additions.map((a) => ({ path: a.path, movedFrom: a.movedFrom, exists: existing.has(a.path) })),
+        deletions,
     );
-    const lines = [
-        ...additions.map((a) =>
-            moved.has(a.movedFrom)
-                ? `move ${a.movedFrom} → ${a.path}`
-                : `${existing.has(a.path) ? 'edit' : 'add'} ${a.path}`,
-        ),
-        ...deletions.filter((path) => !moved.has(path)).map((path) => `delete ${path}`),
-    ];
-    if (lines.length === 1) return `nosk: ${lines[0]}`;
-    return `nosk: update ${lines.length} files\n\n${lines.join('\n')}`;
-}
 
 async function pool(items, size, fn) {
     let next = 0;
@@ -214,16 +198,12 @@ export class VaultSync extends Emitter {
                 this.setState('idle');
                 return { head, changed: [], removed: [], merged: [], conflicts: [] };
             }
-            const remote = (await this.github.listFiles(head))
-                .filter((f) => isTracked(f.path))
-                .map((f) => ({ ...f, kind: kindOf(f.path) }));
-            const local = new Map((await this.store.allFiles()).map((f) => [f.path, f]));
-            const changed = remote.filter((f) => {
-                const mine = local.get(f.path);
-                return !mine || mine.sha !== f.sha || (eager(f) && mine.text === undefined);
-            });
-            const remotePaths = new Set(remote.map((f) => f.path));
-            const removed = [...local.keys()].filter((path) => !remotePaths.has(path));
+            // The core decides what this device keeps and what must be downloaded.
+            const listed = await this.github.listFiles(head);
+            const plan = planPull(listed, await this.store.allFiles(), EAGER_TEXT_LIMIT);
+            const remote = plan.tracked.map((t) => ({ ...listed[t.index], kind: t.kind, fetch: t.fetch }));
+            const changed = remote.filter((f) => f.fetch !== 'keep');
+            const { removed } = plan;
 
             let done = 0;
             let batch = [];
@@ -242,10 +222,10 @@ export class VaultSync extends Emitter {
             const rowOf = (file) => ({ path: file.path, sha: file.sha, size: file.size, kind: file.kind });
             try {
                 // Binaries are only listed here; they download when first viewed.
-                for (const file of changed.filter((f) => !eager(f))) await add(rowOf(file));
+                for (const file of changed.filter((f) => f.fetch === 'list')) await add(rowOf(file));
                 // Text comes ~50 files per GraphQL request; anything it can't return
                 // (truncated, odd encodings) falls back to one REST request per file.
-                const texts = changed.filter(eager);
+                const texts = changed.filter((f) => f.fetch === 'text');
                 const chunks = [];
                 for (let i = 0; i < texts.length; i += TEXT_BATCH) chunks.push(texts.slice(i, i + TEXT_BATCH));
                 await pool(chunks, 3, async (chunk) => {
@@ -288,43 +268,32 @@ export class VaultSync extends Emitter {
     async rebasePending(remote) {
         const merged = [];
         const conflicts = [];
+        const stamp = conflictStamp();
         for (const edit of await this.store.allPending()) {
             const theirs = remote.get(edit.path);
             if ((theirs?.sha ?? null) === edit.baseSha) continue;
-            if (!theirs) {
-                // Deleted on GitHub. A local delete agrees; a local edit brings the file back.
-                if (edit.text === null) await this.store.deletePending(edit.path);
-                else await this.store.putPending({ ...edit, baseSha: null, baseText: '' });
-                continue;
-            }
-            if (edit.blobSha) {
-                // A moved binary landing where GitHub now has a file: ours wins, nothing to merge.
-                if (theirs.sha === edit.blobSha) await this.store.deletePending(edit.path);
-                else await this.store.putPending({ ...edit, baseSha: theirs.sha });
-                continue;
-            }
-            const remoteText = (await this.store.getFile(edit.path))?.text ?? '';
-            if (edit.text === null) {
-                // Changed on GitHub while deleted here: keep the changed version.
-                await this.store.deletePending(edit.path);
-                conflicts.push({ path: edit.path, kept: 'remote' });
-                continue;
-            }
-            const result = merge3(edit.baseText ?? '', edit.text, remoteText);
-            if (result.text === remoteText) await this.store.deletePending(edit.path);
-            else await this.store.putPending({ ...edit, text: result.text, baseSha: theirs.sha, baseText: remoteText });
-            merged.push(edit.path);
-            if (result.conflicts) {
-                const copy = conflictPath(edit.path);
+            // The core decides; this applies it.
+            const remoteText =
+                theirs && !edit.blobSha && edit.text !== null
+                    ? ((await this.store.getFile(edit.path))?.text ?? '')
+                    : '';
+            const r = rebaseEdit(edit, theirs?.sha ?? null, remoteText, stamp);
+            if (r.step === 'drop') await this.store.deletePending(edit.path);
+            else if (r.step === 'put')
+                await this.store.putPending({ ...edit, text: r.text, baseSha: r.baseSha, baseText: r.baseText });
+            else if (r.step === 'rebase') await this.store.putPending({ ...edit, baseSha: r.baseSha });
+            if (r.merged) merged.push(edit.path);
+            if (r.conflict === 'remote') conflicts.push({ path: edit.path, kept: 'remote' });
+            if (r.conflict === 'local') {
                 await this.store.putPending({
-                    path: copy,
+                    path: r.copy,
                     kind: theirs.kind,
-                    text: remoteText,
+                    text: r.copyText,
                     baseSha: null,
                     baseText: '',
                     updatedAt: Date.now(),
                 });
-                conflicts.push({ path: edit.path, copy, kept: 'local' });
+                conflicts.push({ path: edit.path, copy: r.copy, kept: 'local' });
             }
         }
         return { merged, conflicts };

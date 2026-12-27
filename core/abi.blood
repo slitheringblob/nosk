@@ -654,6 +654,141 @@ pub fn c_render(links_h: u64, data_h: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- sync
+
+/// A path's kind (note, text, image, pdf, config, file).
+@export("nosk_kind_of")
+pub fn c_kind_of(path: [u8], mut out: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.sync.kind_of(p)), mut out)
+}
+
+/// 1 if a device syncs this path.
+@export("nosk_is_tracked")
+pub fn c_is_tracked(path: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    if nosk.sync.is_tracked(p) { 1 } else { 0 }
+}
+
+/// What a pull downloads. Fields in: [eager limit, remote count, (path, sha, size) per remote
+/// file, (path, sha, has text "1"/"") per local file]. Fields out: [tracked count, (index, kind,
+/// "k" keep / "t" text / "l" list) per tracked file, removed paths...].
+@export("nosk_plan_pull")
+pub fn c_plan_pull(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() < 2 { return BAD_UTF8 }
+    let limit = std.num.parse_u64(a[0]) ?? 0
+    let n = std.num.parse_u64(a[1]) ?? 0
+    if 2 + n * 3 > a.len() || (a.len() - 2 - n * 3) % 3 != 0 { return BAD_UTF8 }
+    let remote: Vec<nosk.sync.Remote> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = 2 + i * 3
+        remote.push(nosk.sync.Remote { path: a[k].clone(), sha: a[k + 1].clone(), size: std.num.parse_u64(a[k + 2]) ?? 0 })
+    }
+    let local: Vec<nosk.sync.Local> = []
+    let k = 2 + n * 3
+    while k + 3 <= a.len() {
+        local.push(nosk.sync.Local { path: a[k].clone(), sha: a[k + 1].clone(), has_text: a[k + 2] == "1" })
+        k += 3
+    }
+    let plan = nosk.sync.plan_pull(remote, local, limit)
+    let f = Fields.new()
+    f.u64(plan.tracked.len())
+    for t in plan.tracked {
+        f.u64(t.0)
+        f.str(t.1)
+        f.str(match t.2 { .Keep => "k", .Text => "t", .List => "l" })
+    }
+    for r in plan.removed { f.str(r) }
+    finish(f.buf.view_of(), mut out)
+}
+
+/// A local edit moved onto what GitHub has. Fields in: [path, text, deleted "1"/"", base sha,
+/// base text, blob sha, their sha ("" if gone), their text, stamp]. Fields out: [step ("same",
+/// "drop", "put", "rebase"), text, base sha, base text, merged "1"/"", conflict, copy path,
+/// copy text].
+@export("nosk_rebase")
+pub fn c_rebase(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 9 { return BAD_UTF8 }
+    let e = nosk.sync.Edit { path: a[0].clone(), text: a[1].clone(), deleted: a[2] == "1", base_sha: a[3].clone(), base_text: a[4].clone(), blob_sha: a[5].clone() }
+    let r = nosk.sync.rebase(e, a[6], a[7], a[8])
+    let f = Fields.new()
+    match r.step {
+        .Same => { f.str("same"); f.str(""); f.str(""); f.str("") }
+        .Drop => { f.str("drop"); f.str(""); f.str(""); f.str("") }
+        .Put { text, base_sha, base_text } => { f.str("put"); f.str(text); f.str(base_sha); f.str(base_text) }
+        .Rebase { base_sha } => { f.str("rebase"); f.str(""); f.str(base_sha); f.str("") }
+    }
+    f.str(if r.merged { "1" } else { "" })
+    f.str(r.conflict)
+    f.str(r.copy)
+    f.str(r.copy_text)
+    finish(f.buf.view_of(), mut out)
+}
+
+@export("nosk_conflict_path")
+pub fn c_conflict_path(path: [u8], stamp: [u8], mut out: [u8]) -> i64 {
+    let .Some(p) = text(path) else { return BAD_UTF8 }
+    let .Some(s) = text(stamp) else { return BAD_UTF8 }
+    finish(std.bytes.of_str(nosk.sync.conflict_path(p, s)), mut out)
+}
+
+/// Fields in: [addition count, (path, moved from, exists "1"/"") per addition, deleted paths...].
+@export("nosk_commit_message")
+pub fn c_commit_message(blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.is_empty() { return BAD_UTF8 }
+    let n = std.num.parse_u64(a[0]) ?? 0
+    if 1 + n * 3 > a.len() { return BAD_UTF8 }
+    let adds: Vec<nosk.sync.Addition> = []
+    for i in 0..n {
+        let k = 1 + i * 3
+        adds.push(nosk.sync.Addition { path: a[k].clone(), moved_from: a[k + 1].clone(), exists: a[k + 2] == "1" })
+    }
+    let dels: Vec<str> = []
+    for k in 1 + n * 3..a.len() { dels.push(a[k].clone()) }
+    finish(std.bytes.of_str(nosk.sync.commit_message(adds, dels)), mut out)
+}
+
+/// Links fixed after files move. `before_h`/`after_h`: vaults holding the paths before and after
+/// the moves. Fields in: [text, note path, its new path, (from, to) per move]. Fields out:
+/// [new text] when a link changed, nothing otherwise.
+@export("nosk_rewrite_links")
+pub fn c_rewrite_links(before_h: u64, after_h: u64, blob: [u8], mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() < 3 || (a.len() - 3) % 2 != 0 { return BAD_UTF8 }
+    let moves: Map<str, str> = Map.new()
+    let k: u64 = 3
+    while k + 1 < a.len() {
+        moves.insert(a[k].clone(), a[k + 1].clone())
+        k += 2
+    }
+    let .Some(bv) = std.hot.try_box_take<nosk.vault.Vault>(before_h) else { return BAD_HANDLE }
+    bv.ready()
+    let result: Option<str> = .None
+    if after_h == before_h {
+        result = nosk.moves.rewrite(a[0], a[1], a[2], bv.links(), bv.links(), moves)
+    } else {
+        let taken: Option<nosk.vault.Vault> = std.hot.try_box_take<nosk.vault.Vault>(after_h)
+        match taken {
+            .Some(av) => {
+                av.ready()
+                result = nosk.moves.rewrite(a[0], a[1], a[2], bv.links(), av.links(), moves)
+                std.hot.box_put<nosk.vault.Vault>(after_h, move av)
+            }
+            .None => {
+                std.hot.box_put<nosk.vault.Vault>(before_h, move bv)
+                return BAD_HANDLE
+            }
+        }
+    }
+    std.hot.box_put<nosk.vault.Vault>(before_h, move bv)
+    let f = Fields.new()
+    if result is .Some(t) { f.str(t) }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- editor and tree
 
 /// What Enter does at the end of `line`: [kind ("", "insert" or "replace"), text].

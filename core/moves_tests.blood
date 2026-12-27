@@ -1,0 +1,32 @@
+namespace nosk.moves_tests
+
+priv fn index(paths: Vec<str>) -> nosk.vault.Vault {
+    let v = nosk.vault.Vault.new()
+    let files: Vec<nosk.vault.File> = []
+    for p in paths { files.push(nosk.vault.File { path: p.clone(), kind: .Other }) }
+    v.load(move files)
+    v.ready()
+    v
+}
+
+test "a rename fixes wikilinks and markdown links to the file" {
+    let before = index(["A/Plan.md", "Notes.md", "img/x.png"])
+    let after = index(["A/Roadmap.md", "Notes.md", "img/x.png"])
+    let moves: Map<str, str> = Map.new()
+    moves.insert("A/Plan.md", "A/Roadmap.md")
+    let text = "See [[Plan#Goals|the plan]], ![[Plan]], [p](A/Plan.md#Next \"t\") and [[Other]] ![x](img/x.png)"
+    let got = nosk.moves.rewrite(text, "Notes.md", "Notes.md", before.links(), after.links(), moves)
+    assert got == .Some("See [[Roadmap#Goals|the plan]], ![[Roadmap]], [p](A/Roadmap.md#Next \"t\") and [[Other]] ![x](img/x.png)")
+    assert nosk.moves.rewrite("nothing [[Other]]", "Notes.md", "Notes.md", before.links(), after.links(), moves) is .None
+}
+
+test "a note that moves keeps its relative links working" {
+    let before = index(["Index.md", "Projects/Spec.md", "Projects/img/my pic.png"])
+    let after = index(["Index.md", "Archive/Projects/Spec.md", "Projects/img/my pic.png"])
+    let moves: Map<str, str> = Map.new()
+    moves.insert("Projects/Spec.md", "Archive/Projects/Spec.md")
+    let got = nosk.moves.rewrite("[home](../Index.md) ![p](img/my%20pic.png) ![q](<img/my pic.png>)", "Projects/Spec.md", "Archive/Projects/Spec.md", before.links(), after.links(), moves)
+    assert (got ?? "") == "[home](../../Index.md) ![p](../../Projects/img/my%20pic.png) ![q](<../../Projects/img/my pic.png>)"
+    assert nosk.moves.relative_path("a/b/Note.md", "a/c/x.png") == "../c/x.png"
+    assert nosk.moves.relative_path("Note.md", "x/y.md") == "x/y.md"
+}

@@ -58,6 +58,9 @@ cd frontend && npm run vendor                                             # refr
 - **Pull** (`sync.js`): branch head → if changed, recursive tree → download only blobs whose sha
   changed. Text comes ~50 files per GraphQL request (`blobTexts`); binaries download on first
   view (`blobUrl`) and are cached by sha. The head is recorded last so interrupted pulls resume.
+  The decisions are core `sync.blood`: what is tracked and its kind (`kindOf`, `isTracked`),
+  what a pull fetches (`planPull`), how a pending edit moves onto the pull (`rebaseEdit`, which
+  merges with `merge3`), commit messages and conflict-copy names. `sync.js` does the IO.
 - **Local edits** go to the `pending` store (`sync.saveLocal/deleteLocal/moveLocal`); the UI
   reads `sync.files()` / `sync.text()`, which overlay pending on GitHub's copy. Never write
   `files` directly: it must always mirror GitHub.
@@ -66,8 +69,8 @@ cd frontend && npm run vendor                                             # refr
   `merge3` (overlaps: ours kept, theirs saved as a conflict copy) and retries. Never write with
   the contents API (no optimistic concurrency).
 - **Moves** (rename, drag in the tree, Move to…, folder moves) all go through `app.moveFiles`,
-  which rewrites `[[wikilinks]]` and `[markdown](links)` vault-wide (`rewriteLinks`; a link is
-  only changed when it no longer names the same file exactly, `LinkIndex.resolveStrict`) and
+  which rewrites `[[wikilinks]]` and `[markdown](links)` vault-wide (`rewriteLinks`, core
+  `moves.blood`; a link is only changed when it no longer names the same file exactly) and
   saves everything with one `sync.moveLocal`. Moved binaries are pending rows with `blobSha`
   (no text); their bytes are sent as base64 at push. `movedFrom` only shapes the commit message.
 - Pull, push and local edits run one at a time through `sync.exclusive()`; open editors flush

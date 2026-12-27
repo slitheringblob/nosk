@@ -94,12 +94,7 @@ test "charts become placeholders and lines render inline" {
     assert one.html == "# not a heading <a class=\"wikilink\" href=\"#/n/Plan.md\">Plan</a>"
 }
 
-test "file kinds and helpers" {
-    assert nosk.render.kind_of("a/b.md") == "note"
-    assert nosk.render.kind_of("x.PNG") == "image"
-    assert nosk.render.kind_of("data.csv") == "text"
-    assert nosk.render.kind_of(".obsidian/app.json") == "config"
-    assert nosk.render.kind_of("archive.zip") == "file"
+test "link helpers" {
     assert nosk.render.encode_component("a b/ü?") == "a%20b%2F%C3%BC%3F"
     assert nosk.render.image_alias("caption|320x180") == ("caption", "320", "180")
     assert nosk.render.image_alias("just alt") == ("just alt", "", "")

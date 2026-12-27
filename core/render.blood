@@ -458,23 +458,6 @@ priv fn unwrap_paragraph(html: str) -> str {
 
 // ---------------------------------------------------------------- links and files
 
-/// A path's kind, as the client's sync names it: note, text, image, pdf, config or file.
-pub fn kind_of(path: str) -> str {
-    if path == ".obsidian/app.json" || path == ".obsidian/daily-notes.json" || path == ".obsidian/templates.json" { return "config" }
-    let slash = (path.rfind("/") ?? 0)
-    let name = if path.contains("/") { path[slash + 1..] } else { path[..] }
-    let dot = name.rfind(".") ?? 0
-    if dot == 0 { return "file" }
-    let ext = std.text.lower(name[dot + 1..])
-    match ext {
-        "md" | "markdown" => "note"
-        "txt" | "json" | "canvas" | "base" | "excalidraw" | "csv" | "tsv" | "yml" | "yaml" | "css" | "js" | "html" | "xml" | "drawio" | "log" | "bib" => "text"
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => "image"
-        "pdf" => "pdf"
-        _ => "file"
-    }
-}
-
 priv fn is_excalidraw(path: str) -> bool {
     let p = std.text.lower(path)
     p.ends_with(".excalidraw") || p.ends_with(".excalidraw.md")
@@ -577,7 +560,7 @@ priv fn wikilink(raw: str, embed: bool, from: str, links: nosk.links.LinkIndex) 
         let mark = if embed { "⧉ " } else { "" }
         return Snip { html: "<a class=\"wikilink is-unresolved\" title=\"Not in this vault\">$mark${esc(label)}</a>" }
     }
-    let kind = kind_of(resolved)
+    let kind = nosk.sync.kind_of(resolved)
     let path = esc(resolved)
     if embed {
         if is_excalidraw(resolved) { return Snip { html: excalidraw_html(resolved, alias), block: true } }

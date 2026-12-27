@@ -5,7 +5,7 @@ import { SidebarLayout } from '../sidebar-layout.js';
 import { PALETTES, theme } from '../theme.js';
 import { confirmDialog, modal, promptDialog, showMenu, toast } from '../ui.js';
 import { el, formatRelativeTime, isEditableTarget, modKey } from '../utils.js';
-import { capturePage } from './core.js';
+import { capturePage, rewriteMovedLinks } from './core.js';
 import { applyTemplate, dailyPath, detectDaily, formatDate } from './daily.js';
 import { bindChartTooltips, showCsv } from './data-view.js';
 import { showDesktopModeHint } from './desktop-mode.js';
@@ -75,41 +75,8 @@ export function taskLines(text) {
  * Returns the new text, or null when nothing changed.
  */
 export function rewriteLinks(text, notePath, { before, after, from, to, moves, newPath = notePath }) {
-    const moved = moves || new Map([[from, to]]);
-    const selfMoved = newPath !== notePath;
-    let changed = false;
-    const next = text.replace(/(!?)\[\[([^\[\]\n]+?)\]\]/g, (match, bang, inner) => {
-        const { target: old, fragment, alias } = parseLinkTarget(inner);
-        if (!old) return match;
-        const was = before.resolveWikilink(old, notePath);
-        if (!was || (!moved.has(was) && !selfMoved)) return match;
-        const goal = moved.get(was) ?? was;
-        if (after.resolveStrict(old, newPath) === goal) return match;
-        const bare = goal.toLowerCase().endsWith('.md') ? displayName(goal) : goal.slice(goal.lastIndexOf('/') + 1);
-        const target = after.resolveWikilink(bare, newPath) === goal ? bare : goal.replace(/\.md$/i, '');
-        changed = true;
-        return `${bang}[[${target}${fragment ? `#${fragment}` : ''}${alias ? `|${alias}` : ''}]]`;
-    });
-    // Markdown links and images: [text](path.md#heading), ![alt](<with spaces.png>).
-    const fixed = next.replace(MD_LINK, (match, open, angled, plain, close) => {
-        const href = angled ?? plain;
-        const hash = href.indexOf('#');
-        const path = hash >= 0 ? href.slice(0, hash) : href;
-        const fragment = hash >= 0 ? href.slice(hash) : '';
-        if (!path || /^[a-z][a-z0-9+.-]*:/i.test(path)) return match;
-        const was = before.resolveHref(path, notePath);
-        if (!was || (!moved.has(was) && !selfMoved)) return match;
-        const goal = moved.get(was) ?? was;
-        if (after.resolveStrict(path, newPath, { markdown: true }) === goal) return match;
-        const relative = relativePath(newPath, goal);
-        changed = true;
-        if (angled !== undefined || /[()<>]/.test(relative)) return `${open}<${relative}${fragment}>${close}`;
-        return `${open}${relative.replace(/ /g, '%20')}${fragment}${close}`;
-    });
-    return changed ? fixed : null;
+    return rewriteMovedLinks(text, notePath, newPath, before.vault, after.vault, moves || new Map([[from, to]]));
 }
-
-const MD_LINK = /(!?\[[^\]\n]*\]\()(?:<([^>\n]+)>|([^)\s]+))(\s+"[^"\n]*"\)|\))/g;
 
 /** Path to `to` written relative to the folder of note `from` (how Obsidian writes markdown links). */
 export function relativePath(from, to) {

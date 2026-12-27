@@ -1,0 +1,208 @@
+namespace nosk.sync
+
+// The decisions behind syncing a vault with GitHub: which files a device keeps, what a pull
+// must download, how a local edit moves onto what was pulled, what a commit is called, and
+// where a conflict copy goes. The client does the fetching and the IndexedDB writes.
+
+// ---------------------------------------------------------------- files
+
+/// Obsidian settings nosk reads (daily notes, templates); the rest of .obsidian is ignored.
+priv const CONFIG_FILES: [str; 3] = [".obsidian/app.json", ".obsidian/daily-notes.json", ".obsidian/templates.json"]
+
+/// A path's kind: note, text, image, pdf, config or file.
+pub fn kind_of(path: str) -> str {
+    if nosk.dom.has(CONFIG_FILES, path) { return "config" }
+    let ext = ext_of(path)
+    match ext {
+        "md" | "markdown" => "note"
+        "txt" | "json" | "canvas" | "base" | "excalidraw" | "csv" | "tsv" | "yml" | "yaml" | "css" | "js" | "html" | "xml" | "drawio" | "log" | "bib" => "text"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "svg" => "image"
+        "pdf" => "pdf"
+        _ => "file"
+    }
+}
+
+/// The extension of a path's last part, lowercased ("" for none, or for ".hidden").
+pub fn ext_of(path: str) -> str {
+    let start: u64 = if path.contains("/") { (path.rfind("/") ?? 0) + 1 } else { 0 }
+    let dot = path.rfind(".") ?? return ""
+    if dot <= start { return "" }
+    std.text.lower(path[dot + 1..])
+}
+
+/// Kinds whose text the client keeps.
+pub fn has_text(kind: str) -> bool { kind == "note" || kind == "text" || kind == "config" }
+
+/// Files a device syncs: everything outside dot-folders, plus the settings nosk reads.
+pub fn is_tracked(path: str) -> bool {
+    if nosk.dom.has(CONFIG_FILES, path) { return true }
+    for part in path.split("/") {
+        if part.starts_with(".") { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- pull
+
+pub struct Remote {
+    pub path: str
+    pub sha: str
+    pub size: u64
+}
+
+pub struct Local {
+    pub path: str
+    pub sha: str
+    pub has_text: bool
+}
+
+/// What to do with each tracked remote file.
+@derive(Copy, Eq, Show)
+pub enum Fetch {
+    /// Up to date on this device.
+    Keep
+    /// Download its text now.
+    Text
+    /// Just list it (binaries, and text past the eager limit, download when opened).
+    List
+}
+
+pub struct PullPlan {
+    /// Indices of the remote files this device tracks, with their kinds and what to fetch.
+    pub tracked: Vec<(u64, str, Fetch)> = []
+    /// Local paths that are no longer on GitHub.
+    pub removed: Vec<str> = []
+}
+
+/// Text files up to `eager_limit` bytes download during a pull; bigger ones, and binaries, when
+/// they're first opened.
+pub fn plan_pull(remote: Vec<Remote>, local: Vec<Local>, eager_limit: u64) -> PullPlan {
+    let mine: Map<str, u64> = Map.new()
+    for i in 0..local.len() { mine.insert(local[i].path.clone(), i) }
+    let plan = PullPlan {}
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..remote.len() {
+        let f = remote[i]
+        if !is_tracked(f.path) { continue }
+        seen.insert(f.path.clone(), true)
+        let kind = kind_of(f.path)
+        let eager = has_text(kind) && f.size <= eager_limit
+        let fetch = if eager { Fetch.Text } else { Fetch.List }
+        let k = mine.get(f.path) ?? local.len()
+        if k < local.len() && local[k].sha == f.sha && (!eager || local[k].has_text) { fetch = Fetch.Keep }
+        plan.tracked.push((i, kind, fetch))
+    }
+    for l in local {
+        if !seen.contains_str(l.path) { plan.removed.push(l.path.clone()) }
+    }
+    plan
+}
+
+// ---------------------------------------------------------------- rebasing local edits
+
+/// A local edit waiting to be pushed.
+pub struct Edit {
+    pub path: str
+    /// The new text ("" for a binary move or a deletion).
+    pub text: str = ""
+    pub deleted: bool = false
+    /// The GitHub version the edit started from ("" for a new file).
+    pub base_sha: str = ""
+    pub base_text: str = ""
+    /// A moved binary: its blob ("" otherwise).
+    pub blob_sha: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Step {
+    /// Nothing changed under it.
+    Same
+    /// The edit is no longer needed: drop it.
+    Drop
+    /// Keep the edit with this text and base (`base_sha` "" for a new file).
+    Put { text: str, base_sha: str, base_text: str }
+    /// A moved binary keeps its bytes on the new base.
+    Rebase { base_sha: str }
+}
+
+pub struct Rebased {
+    pub step: Step = .Same
+    /// Merged with GitHub's change.
+    pub merged: bool = false
+    /// "local" (ours kept, theirs saved as `copy`), "remote" (theirs kept), or "".
+    pub conflict: str = ""
+    pub copy: str = ""
+    /// The text of the conflict copy (GitHub's version).
+    pub copy_text: str = ""
+}
+
+/// Move `e` onto what GitHub has now: `theirs_sha` ("" when the file is gone) and its text.
+/// Changes on both sides merge; where they overlap, ours wins and theirs becomes a conflict
+/// copy named with `stamp` ("2026-11-21 14.05").
+pub fn rebase(e: Edit, theirs_sha: str, theirs_text: str, stamp: str) -> Rebased {
+    if theirs_sha == e.base_sha { return Rebased {} }
+    if theirs_sha.is_empty() {
+        // Deleted on GitHub. A local delete agrees; a local edit brings the file back.
+        if e.deleted { return Rebased { step: .Drop } }
+        return Rebased { step: .Put { text: e.text.clone(), base_sha: "", base_text: "" } }
+    }
+    if !e.blob_sha.is_empty() {
+        // A moved binary landing where GitHub now has a file: ours wins, nothing to merge.
+        if theirs_sha == e.blob_sha { return Rebased { step: .Drop } }
+        return Rebased { step: .Rebase { base_sha: theirs_sha.clone() } }
+    }
+    if e.deleted {
+        // Changed on GitHub while deleted here: keep the changed version.
+        return Rebased { step: .Drop, conflict: "remote" }
+    }
+    let m = nosk.merge.merge3(e.base_text, e.text, theirs_text)
+    let out = Rebased { merged: true }
+    out.step = if m.text == theirs_text { .Drop } else { .Put { text: m.text.clone(), base_sha: theirs_sha.clone(), base_text: theirs_text.clone() } }
+    if m.conflicts > 0 {
+        out.conflict = "local"
+        out.copy = conflict_path(e.path, stamp)
+        out.copy_text = theirs_text.clone()
+    }
+    out
+}
+
+/// "Folder/Note (conflict 2026-11-21 14.05).md", next to the original.
+pub fn conflict_path(path: str, stamp: str) -> str {
+    let start: u64 = if path.contains("/") { (path.rfind("/") ?? 0) + 1 } else { 0 }
+    let dot = path.rfind(".") ?? 0
+    if dot > start { return "${path[..dot]} (conflict $stamp)${path[dot..]}" }
+    "$path (conflict $stamp)"
+}
+
+// ---------------------------------------------------------------- commits
+
+pub struct Addition {
+    pub path: str
+    /// Where it was moved from ("" if it wasn't).
+    pub moved_from: str = ""
+    /// GitHub already has a file at `path`.
+    pub exists: bool = false
+}
+
+/// "nosk: edit Plan.md", or "nosk: update 3 files" with one line per file.
+pub fn commit_message(additions: Vec<Addition>, deletions: Vec<str>) -> str {
+    let deleted: Map<str, bool> = Map.new()
+    for d in deletions { deleted.insert(d.clone(), true) }
+    let moved: Map<str, bool> = Map.new()
+    for a in additions {
+        if !a.moved_from.is_empty() && deleted.contains_str(a.moved_from) { moved.insert(a.moved_from.clone(), true) }
+    }
+    let lines: Vec<str> = []
+    for a in additions {
+        if !a.moved_from.is_empty() && moved.contains_str(a.moved_from) {
+            lines.push("move ${a.moved_from} → ${a.path}")
+        } else {
+            lines.push("${if a.exists { "edit" } else { "add" }} ${a.path}")
+        }
+    }
+    for d in deletions {
+        if !moved.contains_str(d) { lines.push("delete $d") }
+    }
+    if lines.len() == 1 { return "nosk: ${lines[0]}" }
+    "nosk: update ${lines.len()} files\n\n${std.text.join(lines, "\n")}"
+}

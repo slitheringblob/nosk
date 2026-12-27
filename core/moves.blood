@@ -1,0 +1,201 @@
+namespace nosk.moves
+
+// Fixing links after files move, as Obsidian does. Only links to a moved file (or every link,
+// when the note itself moved) are checked, and a link is only changed when it no longer names
+// the same file exactly; it then gets the shortest name that does. Wikilinks keep their
+// #fragment and |alias; markdown links become relative to the note's (new) folder.
+
+/// `text` (the note at `note_path`, which ends up at `new_path`) with its links fixed, or
+/// .None when nothing changed. `before`/`after` resolve against the paths before and after the
+/// moves; `moves` maps old path to new path.
+pub fn rewrite(text: str, note_path: str, new_path: str, before: nosk.links.LinkIndex, after: nosk.links.LinkIndex, moves: Map<str, str>) -> Option<str> {
+    let self_moved = new_path != note_path
+    let changed = false
+    let next = wikilinks(text, note_path, new_path, before, after, moves, self_moved, mut changed)
+    let fixed = markdown_links(next, note_path, new_path, before, after, moves, self_moved, mut changed)
+    if changed { .Some(fixed) } else { .None }
+}
+
+/// Where `path` goes: its new path when it moved, else itself.
+priv fn goal_of(was: str, moves: Map<str, str>) -> str { moves.get(was) ?? was.clone() }
+
+priv fn wikilinks(text: str, note_path: str, new_path: str, before: nosk.links.LinkIndex, after: nosk.links.LinkIndex, moves: Map<str, str>, self_moved: bool, mut changed: bool) -> str {
+    let out = std.text.with_capacity(text.len() + 16)
+    let n = text.len()
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let open = if b == '!' { i + 1 } else { i }
+        if (b == '[' || b == '!') && text[open..].starts_with("[[") {
+            let k = open + 2
+            while k < n && text.byte(k) != '[' && text.byte(k) != ']' && text.byte(k) != '\n' { k += 1 }
+            if k > open + 2 && text[k..].starts_with("]]") {
+                let inner = text[open + 2..k].clone()
+                if fixed_wikilink(inner, note_path, new_path, before, after, moves, self_moved) is .Some(link) {
+                    out.push(text[seg..open])
+                    out.push(link)
+                    changed = true
+                    i = k + 2
+                    seg = i
+                    continue
+                }
+                i = k + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[seg..])
+    out
+}
+
+/// The new [[...]] for `inner`, if it needs one.
+priv fn fixed_wikilink(inner: str, note_path: str, new_path: str, before: nosk.links.LinkIndex, after: nosk.links.LinkIndex, moves: Map<str, str>, self_moved: bool) -> Option<str> {
+    let target = inner.clone()
+    let alias = ""
+    if inner.contains("|") {
+        let bar = inner.find("|") ?? 0
+        alias = inner[bar + 1..].trim().clone()
+        target = inner[..bar].clone()
+    }
+    let fragment = ""
+    if target.contains("#") {
+        let hash = target.find("#") ?? 0
+        fragment = target[hash + 1..].trim().clone()
+        target = target[..hash].clone()
+    }
+    let old = target.trim().clone()
+    if old.is_empty() { return .None }
+    let was = before.resolve_wikilink(old, note_path) ?? return .None
+    if !moves.contains_str(was) && !self_moved { return .None }
+    let goal = goal_of(was, moves)
+    if after.resolve_strict(old, new_path, false) is .Some(now) {
+        if now == goal { return .None }
+    }
+    let name_start: u64 = if goal.contains("/") { (goal.rfind("/") ?? 0) + 1 } else { 0 }
+    let is_note = std.text.lower(goal).ends_with(".md")
+    let bare = if is_note { nosk.links.display_name(goal) } else { goal[name_start..].clone() }
+    let full = if is_note { goal[..goal.len() - 3].clone() } else { goal.clone() }
+    let shortest = match after.resolve_wikilink(bare, new_path) { .Some(p) => p == goal, .None => false }
+    let name = if shortest { bare } else { full }
+    let link = "[[$name"
+    if !fragment.is_empty() { link.push("#$fragment") }
+    if !alias.is_empty() { link.push("|$alias") }
+    link.push("]]")
+    .Some(link)
+}
+
+priv fn markdown_links(text: str, note_path: str, new_path: str, before: nosk.links.LinkIndex, after: nosk.links.LinkIndex, moves: Map<str, str>, self_moved: bool, mut changed: bool) -> str {
+    let out = std.text.with_capacity(text.len() + 16)
+    let n = text.len()
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let j = if b == '!' { i + 1 } else { i }
+        if (b == '[' || b == '!') && j < n && text.byte(j) == '[' {
+            if link_at(text, j) is .Some(m) {
+                // m: (destination start, destination end, angled, close start, end)
+                let href = text[m.0..m.1].clone()
+                if fixed_href(href, m.2, note_path, new_path, before, after, moves, self_moved) is .Some(dest) {
+                    let dest_start = if m.2 { m.0 - 1 } else { m.0 }
+                    let dest_end = if m.2 { m.1 + 1 } else { m.1 }
+                    out.push(text[seg..dest_start])
+                    out.push(dest)
+                    out.push(text[dest_end..m.4])
+                    changed = true
+                    i = m.4
+                    seg = i
+                    continue
+                }
+                i = m.4
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[seg..])
+    out
+}
+
+/// `[text](dest)` or `[text](<dest> "title")` with its "[" at `j`: (dest start, dest end,
+/// angled, close start, end).
+priv fn link_at(s: str, j: u64) -> Option<(u64, u64, bool, u64, u64)> {
+    let n = s.len()
+    let k = j + 1
+    while k < n && s.byte(k) != ']' && s.byte(k) != '\n' { k += 1 }
+    if k + 1 >= n || s.byte(k) != ']' || s.byte(k + 1) != '(' { return .None }
+    let p = k + 2
+    let start = p
+    let end = p
+    let angled = false
+    if p < n && s.byte(p) == '<' {
+        let q = p + 1
+        while q < n && s.byte(q) != '>' && s.byte(q) != '\n' { q += 1 }
+        if q >= n || s.byte(q) != '>' || q == p + 1 { return .None }
+        start = p + 1
+        end = q
+        angled = true
+        p = q + 1
+    } else {
+        let q = p
+        while q < n && s.byte(q) != ')' && !std.text.is_ascii_space(s.byte(q)) { q += 1 }
+        if q == p { return .None }
+        end = q
+        p = q
+    }
+    let close = p
+    if p < n && s.byte(p) == ')' { return .Some((start, end, angled, close, p + 1)) }
+    // \s+"title")
+    let q = p
+    while q < n && std.text.is_ascii_space(s.byte(q)) { q += 1 }
+    if q == p || q >= n || s.byte(q) != '"' { return .None }
+    let r = q + 1
+    while r < n && s.byte(r) != '"' && s.byte(r) != '\n' { r += 1 }
+    if r + 1 >= n || s.byte(r) != '"' || s.byte(r + 1) != ')' { return .None }
+    .Some((start, end, angled, close, r + 2))
+}
+
+/// The new destination for `href` (with its angle brackets if it needs them), if it needs one.
+priv fn fixed_href(href: str, angled: bool, note_path: str, new_path: str, before: nosk.links.LinkIndex, after: nosk.links.LinkIndex, moves: Map<str, str>, self_moved: bool) -> Option<str> {
+    let hash = if href.contains("#") { href.find("#") ?? href.len() } else { href.len() }
+    let path = href[..hash].clone()
+    let fragment = href[hash..].clone()
+    if path.is_empty() || has_scheme(path) { return .None }
+    let was = before.resolve_href(path, note_path) ?? return .None
+    if !moves.contains_str(was) && !self_moved { return .None }
+    let goal = goal_of(was, moves)
+    if after.resolve_strict(path, new_path, true) is .Some(now) {
+        if now == goal { return .None }
+    }
+    let relative = relative_path(new_path, goal)
+    if angled || relative.contains("(") || relative.contains(")") || relative.contains("<") || relative.contains(">") {
+        return .Some("<$relative$fragment>")
+    }
+    .Some("${relative.replace(" ", "%20")}$fragment")
+}
+
+priv fn has_scheme(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == ':' { return true }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+    }
+    false
+}
+
+/// Path to `to` written relative to the folder of note `from` (how Obsidian writes markdown
+/// links).
+pub fn relative_path(from: str, to: str) -> str {
+    let base = from.split("/")
+    base.truncate(base.len() - 1)
+    let target = to.split("/")
+    let common: u64 = 0
+    while common < base.len() && common + 1 < target.len() && base[common] == target[common] { common += 1 }
+    let parts: Vec<str> = []
+    for _ in common..base.len() { parts.push("..") }
+    for k in common..target.len() { parts.push(target[k].clone()) }
+    std.text.join(parts, "/")
+}

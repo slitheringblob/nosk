@@ -1,0 +1,79 @@
+namespace nosk.sync_tests
+
+test "kinds, tracked paths and extensions" {
+    assert nosk.sync.kind_of("a/Note.md") == "note"
+    assert nosk.sync.kind_of("pic.PNG") == "image"
+    assert nosk.sync.kind_of("x.canvas") == "text"
+    assert nosk.sync.kind_of("doc.pdf") == "pdf"
+    assert nosk.sync.kind_of("a.docx") == "file"
+    assert nosk.sync.kind_of("README") == "file"
+    assert nosk.sync.kind_of(".obsidian/daily-notes.json") == "config"
+    assert nosk.sync.ext_of("a.b/c") == ""
+    assert nosk.sync.ext_of(".hidden") == ""
+    assert !nosk.sync.is_tracked(".obsidian/plugins/x/main.js")
+    assert nosk.sync.is_tracked(".obsidian/daily-notes.json")
+    assert !nosk.sync.is_tracked(".trash/old.md")
+    assert !nosk.sync.is_tracked("Notes/.hidden/x.md")
+    assert nosk.sync.is_tracked("Notes/x.md")
+}
+
+test "a pull downloads changed text, lists binaries, and drops what's gone" {
+    let remote: Vec<nosk.sync.Remote> = [
+        nosk.sync.Remote { path: "Same.md", sha: "a", size: 10 },
+        nosk.sync.Remote { path: "Changed.md", sha: "b2", size: 10 },
+        nosk.sync.Remote { path: "New.md", sha: "c", size: 10 },
+        nosk.sync.Remote { path: "pic.png", sha: "d", size: 10 },
+        nosk.sync.Remote { path: "Huge.md", sha: "e", size: 5000 },
+        nosk.sync.Remote { path: "NoText.md", sha: "f", size: 10 },
+        nosk.sync.Remote { path: ".obsidian/workspace.json", sha: "g", size: 10 },
+    ]
+    let local: Vec<nosk.sync.Local> = [
+        nosk.sync.Local { path: "Same.md", sha: "a", has_text: true },
+        nosk.sync.Local { path: "Changed.md", sha: "b1", has_text: true },
+        nosk.sync.Local { path: "NoText.md", sha: "f", has_text: false },
+        nosk.sync.Local { path: "Gone.md", sha: "h", has_text: true },
+    ]
+    let plan = nosk.sync.plan_pull(remote, local, 1000)
+    assert plan.tracked.len() == 6
+    assert plan.tracked[0] == (0, "note", nosk.sync.Fetch.Keep)
+    assert plan.tracked[1] == (1, "note", nosk.sync.Fetch.Text)
+    assert plan.tracked[2] == (2, "note", nosk.sync.Fetch.Text)
+    assert plan.tracked[3] == (3, "image", nosk.sync.Fetch.List)
+    assert plan.tracked[4] == (4, "note", nosk.sync.Fetch.List)
+    assert plan.tracked[5] == (5, "note", nosk.sync.Fetch.Text)
+    assert plan.removed == ["Gone.md"]
+}
+
+test "rebasing a local edit onto what was pulled" {
+    let e = nosk.sync.Edit { path: "N.md", text: "a\nmine\nc\n", base_sha: "s1", base_text: "a\nb\nc\n" }
+    assert nosk.sync.rebase(e, "s1", "", "2026-12-27 10.00").step == .Same
+    let clean = nosk.sync.rebase(e, "s2", "a\nb\nc\nd\n", "2026-12-27 10.00")
+    assert clean.merged
+    assert clean.step == .Put { text: "a\nmine\nc\nd\n", base_sha: "s2", base_text: "a\nb\nc\nd\n" }
+    assert clean.conflict == ""
+    let clash = nosk.sync.rebase(e, "s2", "a\ntheirs\nc\n", "2026-12-27 10.00")
+    assert clash.conflict == "local"
+    assert clash.copy == "N (conflict 2026-12-27 10.00).md"
+    assert clash.copy_text == "a\ntheirs\nc\n"
+    let same = nosk.sync.rebase(e, "s2", "a\nmine\nc\n", "x")
+    assert same.step == .Drop
+    let gone = nosk.sync.rebase(e, "", "", "x")
+    assert gone.step == .Put { text: "a\nmine\nc\n", base_sha: "", base_text: "" }
+    let del = nosk.sync.Edit { path: "N.md", deleted: true, base_sha: "s1" }
+    assert nosk.sync.rebase(del, "", "", "x").step == .Drop
+    let changed = nosk.sync.rebase(del, "s2", "new", "x")
+    assert changed.step == .Drop
+    assert changed.conflict == "remote"
+    let moved = nosk.sync.Edit { path: "img/p.png", blob_sha: "b", base_sha: "" }
+    assert nosk.sync.rebase(moved, "b", "", "x").step == .Drop
+    assert nosk.sync.rebase(moved, "z", "", "x").step == .Rebase { base_sha: "z" }
+}
+
+test "conflict copies and commit messages" {
+    assert nosk.sync.conflict_path("Folder/Note.md", "2026-11-21 14.05") == "Folder/Note (conflict 2026-11-21 14.05).md"
+    assert nosk.sync.conflict_path("a.b/README", "s") == "a.b/README (conflict s)"
+    let one: Vec<nosk.sync.Addition> = [nosk.sync.Addition { path: "Plan.md", exists: true }]
+    assert nosk.sync.commit_message(one, []) == "nosk: edit Plan.md"
+    let adds: Vec<nosk.sync.Addition> = [nosk.sync.Addition { path: "New/Plan.md", moved_from: "Plan.md" }, nosk.sync.Addition { path: "Idea.md" }]
+    assert nosk.sync.commit_message(adds, ["Plan.md", "Old.md"]) == "nosk: update 3 files\n\nmove Plan.md → New/Plan.md\nadd Idea.md\ndelete Old.md"
+}
