@@ -500,6 +500,14 @@ export function templateStarters() {
     return out;
 }
 
+/** What changed from `before` to `after`: [{ op: ' ' | '-' | '+' | '~', text, skipped }]. */
+export function lineDiff(before, after, { context = 3 } = {}) {
+    const f = core.fields('nosk_line_diff', [], [writeFields([before, after])], [context]);
+    const lines = [];
+    for (let i = 0; i + 2 < f.length; i += 3) lines.push({ op: f[i], text: f[i + 1], skipped: Number(f[i + 2]) });
+    return lines;
+}
+
 /**
  * A CSV/TSV file as a table: { error, headers, numeric: [bool], rows: [[cell]] }. At most
  * `maxRows` rows (0: all).

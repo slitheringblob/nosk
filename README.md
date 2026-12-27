@@ -51,6 +51,10 @@ repo you own. If that folder is an Obsidian vault, Obsidian keeps working exactl
   columns. A ` ```chart ` block draws a line, bar or scatter chart in a note, from a vault CSV
   or from data written in the block; `![[results.csv]]` shows a table. Charts redraw when the
   CSV changes, so a training run's log updates its note as it writes.
+- **Go back in time.** `Alt+H` (or History in a file's menu) lists a note's earlier versions,
+  shows what changed since each one, and restores any of them as a new edit. In git mode and on
+  GitHub the versions are commits; in a local folder nosk keeps its own copy each time you save
+  over a note (at most every 10 minutes, the newest 100), outside the vault.
 - **Find anything.** Jump to a note with `⌘O`, search every word (in notes and papers) with `/`,
   filter by `#tag`.
 - **See how it connects.** The graph view (`Alt+G`) draws every note and link, with tags,

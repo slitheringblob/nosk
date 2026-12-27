@@ -1,0 +1,174 @@
+namespace desk.history
+
+// A file's earlier versions. In git mode they are its commits (renames followed). In folder mode
+// nosk keeps its own snapshots: before a save replaces a text file, the old text is copied to
+// the data folder, outside the vault, at most once per SNAPSHOT_GAP_MS per file, newest
+// KEEP kept. Nothing here writes inside the vault.
+
+/// One version: `id` is a commit sha or a snapshot's time; `date` is ISO 8601 (git) or unix ms
+/// (snapshots); `path` is where the file was then.
+@derive(Eq, Show, std.Json)
+pub struct Version {
+    pub id: str,
+    pub date: str,
+    pub author: str = "",
+    pub message: str = "",
+    pub path: str,
+}
+
+priv const SNAPSHOT_GAP_MS: i64 = 10 * 60 * 1000
+priv const KEEP: u64 = 100
+priv const MAX_BYTES: u64 = 2 * 1024 * 1024
+priv const GIT_NS: u64 = 20_000_000_000
+
+// ------------------------------------------------------------------ git
+
+/// The commits that changed `path`, newest first (at most 100).
+pub fn git_versions(root: str, path: str) -> Vec<Version> needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["log", "--follow", "-n", "100", "--format=%x1e%H%x1f%aI%x1f%an%x1f%s", "--name-only", "--", path.clone()]
+    let out = try { desk.git.run(root, args, GIT_NS)? } catch { std.sys.IoError { .. } => return [] }
+    if !(out.status is .Code { code: 0 }) { return [] }
+    parse_log(out.stdout, path)
+}
+
+/// `git log --format=<RS>sha<US>date<US>author<US>subject --name-only` output.
+pub fn parse_log(text: str, path: str) -> Vec<Version> {
+    let out: Vec<Version> = []
+    for chunk in text.split("\u{1e}") {
+        let lines = chunk.split("\n")
+        if lines.is_empty() { continue }
+        let head = lines[0].clone()
+        let fields = head.split("\u{1f}")
+        if fields.len() < 4 { continue }
+        // The file's name in that commit: the last non-empty line after the header.
+        let at = path.clone()
+        for i in 1..lines.len() {
+            let l = lines[i].trim()
+            if !l.is_empty() { at = l.clone() }
+        }
+        out.push(Version { id: fields[0].clone(), date: fields[1].clone(), author: fields[2].clone(), message: fields[3].clone(), path: at })
+    }
+    out
+}
+
+/// A full commit sha: 40 (or 64) lowercase hex digits.
+pub fn is_sha(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The file's text at commit `id`, where it was then called `path`.
+pub fn git_text(root: str, id: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if !is_sha(id) { return .None }
+    let out = try { desk.git.run(root, ["show", "${id}:${path}"], GIT_NS)? } catch { std.sys.IoError { .. } => return .None }
+    if !(out.status is .Code { code: 0 }) { return .None }
+    .Some(out.stdout)
+}
+
+// ------------------------------------------------------------------ snapshots
+
+/// FNV-1a of the vault's folder, so each vault has its own snapshot folder.
+priv fn vault_key(root: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..root.len() {
+        h = h ^ root.byte(i).to_u64()
+        h = h.wrapping_mul(0x100000001b3)
+    }
+    let s = ""
+    std.text.push_hex_u64(mut s, h, 16)
+    s
+}
+
+/// Folder-mode snapshots of one vault: kept under `data_dir`, for the vault at `root`.
+pub struct Snapshots {
+    pub data_dir: str,
+    pub root: str,
+}
+
+/// Where `path`'s snapshots live.
+pub fn Snapshots.dir(s: Snapshots, path: str) -> str {
+    "${s.data_dir}/history/${vault_key(s.root)}/${path}.versions"
+}
+
+priv fn stamps(dir: str) -> Vec<i64> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<i64> = []
+    for e in entries {
+        let name = e.name.clone()
+        if !name.ends_with(".snap") { continue }
+        let digits = name[..name.len() - 5].clone()
+        if all_digits(digits) { out.push((std.num.parse_u64(digits) ?? 0).to_i64()) }
+    }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+/// Before `path` is overwritten: keep its current text, unless the last snapshot is recent.
+pub fn Snapshots.take(s: Snapshots, path: str, now_ms: i64) needs { std.sys.Fs } {
+    if s.data_dir.is_empty() || desk.paths.kind_of(path) != "note" && desk.paths.kind_of(path) != "text" { return }
+    let full = desk.paths.join(s.root, path)
+    let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => return }
+    if !(st.kind is .File) || st.len > MAX_BYTES { return }
+    let dir = s.dir(path)
+    let have = stamps(dir)
+    if have.len() > 0 && now_ms - have[0] < SNAPSHOT_GAP_MS { return }
+    let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("${dir}/${now_ms}.snap", bytes)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    // Keep the newest KEEP (the one just written is first once listed again).
+    let all = stamps(dir)
+    for i in KEEP..all.len() { std.sys.Fs.remove("${dir}/${all[i]}.snap") ?? () }
+}
+
+/// `path`'s snapshots, newest first.
+pub fn Snapshots.list(s: Snapshots, path: str) -> Vec<Version> needs { std.sys.Fs } {
+    let out: Vec<Version> = []
+    for t in stamps(s.dir(path)) {
+        out.push(Version { id: "$t", date: "$t", message: "saved", path: path.clone() })
+    }
+    out
+}
+
+/// A snapshot's text.
+pub fn Snapshots.text(s: Snapshots, path: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !all_digits(id) { return .None }
+    let file = "${s.dir(path)}/${id}.snap"
+    // A snapshot that's gone or isn't UTF-8 is simply not offered.
+    .Some(std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed => return .None
+    })
+}
+
+/// Snapshots follow a moved file. Returns whether they moved (false when there were none, or
+/// the move failed: the file itself has moved either way, only its older copies stay behind).
+pub fn Snapshots.moved(s: Snapshots, from: str, to: str) -> bool needs { std.sys.Fs } {
+    if s.data_dir.is_empty() { return false }
+    let a = s.dir(from)
+    let b = s.dir(to)
+    if !(std.sys.Fs.exists(a) ?? false) || (std.sys.Fs.exists(b) ?? false) { return false }
+    let parent = b[..b.rfind("/") ?? 0].clone()
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.rename(a, b)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

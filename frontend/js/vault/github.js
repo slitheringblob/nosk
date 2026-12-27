@@ -77,6 +77,30 @@ export class GitHub {
         return this.request(this.repoPath);
     }
 
+    /** The commits on `branch` that touched `path`, newest first. */
+    async fileHistory(branch, path, { perPage = 50 } = {}) {
+        const query = new URLSearchParams({ sha: branch, path, per_page: String(perPage) });
+        const commits = await this.request(`${this.repoPath}/commits?${query}`);
+        return (Array.isArray(commits) ? commits : []).map((c) => ({
+            id: c.sha,
+            date: new Date(c.commit?.author?.date || c.commit?.committer?.date || 0),
+            author: c.commit?.author?.name || c.author?.login || '',
+            message: String(c.commit?.message || '').split('\n')[0],
+            path,
+        }));
+    }
+
+    /** A file's text at a commit, or null (binary, too large, or not there). */
+    async textAt(sha, path) {
+        if (!/^[0-9a-f]{40}$/i.test(sha)) return null;
+        const data = await this.graphql(
+            `query ($owner: String!, $name: String!, $expr: String!) { repository(owner: $owner, name: $name) { object(expression: $expr) { ... on Blob { text isBinary isTruncated } } } }`,
+            { owner: this.owner, name: this.repo, expr: `${sha}:${path}` },
+        );
+        const blob = data.repository?.object;
+        return blob && !blob.isBinary && !blob.isTruncated && typeof blob.text === 'string' ? blob.text : null;
+    }
+
     /** Commit sha at the tip of a branch. */
     async headCommit(branch) {
         const ref = await this.request(`${this.repoPath}/git/ref/heads/${encodePath(branch)}`);

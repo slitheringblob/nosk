@@ -18,6 +18,7 @@ import {
 } from './excalidraw.js';
 import { GitHub, GitHubError, OfflineError } from './github.js';
 import { VaultGraph } from './graph.js';
+import { showHistory } from './history-view.js';
 import { LinkIndex, displayName, parseLinkTarget } from './links.js';
 import { LocalApi, LocalError, LocalSync, isLocalApp } from './local.js';
 import { Palette } from './palette.js';
@@ -859,6 +860,10 @@ class VaultApp {
             } else if (event.altKey && (key === 't' || event.code === 'KeyT')) {
                 event.preventDefault();
                 this.newFromTemplate();
+            } else if (event.altKey && (key === 'h' || event.code === 'KeyH')) {
+                event.preventDefault();
+                const open = this.current?.path;
+                if (open && (this.current.kind === 'note' || this.current.kind === 'text')) this.showHistory(open);
             } else if (event.altKey && (key === 'l' || event.code === 'KeyL')) {
                 event.preventDefault();
                 this.graph?.toggleLocal();
@@ -1298,6 +1303,44 @@ class VaultApp {
         return [
             { icon: '⌘', label: 'papers', kind: 'command', hint: 'Alt+P', run: () => (location.hash = '#/papers') },
         ];
+    }
+
+    historyCommands(query) {
+        const q = String(query || '')
+            .trim()
+            .toLowerCase();
+        const open = this.current?.path;
+        if (q.length < 2 || !open || !'history'.startsWith(q) || !['note', 'text'].includes(this.current.kind))
+            return [];
+        return [
+            {
+                icon: '⌘',
+                label: `history of ${displayName(open)}`,
+                kind: 'command',
+                hint: 'Alt+H',
+                run: () => this.showHistory(open),
+            },
+        ];
+    }
+
+    /** Earlier versions of a note, and restoring one (saved as a new edit). */
+    async showHistory(path) {
+        this.editor?.flush();
+        const current = (await this.sync.text(path).catch(() => null)) ?? '';
+        const mode = this.github ? 'github' : this.connection?.mode || '';
+        await showHistory({
+            path,
+            sync: this.sync,
+            current,
+            mode,
+            onRestore: async (text) => {
+                await this.sync.saveLocal(path, text);
+                this.search.invalidate();
+                if (this.editor && this.editorPath === path) this.editor.setValue(text);
+                toast(`Restored ${displayName(path)}.`, { type: 'success' });
+                await this.route({ keepScroll: true });
+            },
+        });
     }
 
     templateCommands(query) {
@@ -1965,6 +2008,9 @@ class VaultApp {
         return [
             { label: 'Rename', icon: '✎', onSelect: () => this.renameFile(path) },
             { label: 'Move to…', icon: '→', onSelect: () => this.moveTo(path) },
+            ...(file && (file.kind === 'note' || file.kind === 'text')
+                ? [{ label: 'History', icon: '⟲', onSelect: () => this.showHistory(path) }]
+                : []),
             ...(this.github
                 ? [
                       {
@@ -2735,6 +2781,7 @@ class VaultApp {
                     ...(this.graph?.commands(query) ?? []),
                     ...this.paperCommands(query),
                     ...this.templateCommands(query),
+                    ...this.historyCommands(query),
                     ...files.map((file) => ({
                         icon: file.kind === 'note' ? '·' : '◇',
                         label: displayName(file.path),

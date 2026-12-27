@@ -115,6 +115,11 @@ cd frontend && npm run vendor                                             # refr
   order. `render.js` turns ```chart blocks and `![[x.csv]]` into placeholders that `hydrate`
   fills (`hydrateData`); `showFile` opens .csv/.tsv in `showCsv`. Notes with charts re-render
   when a CSV changes (`showingData`).
+- **History** (`history-view.js`; core `merge.line_diff`; desktop `history.blood`): both sync
+  classes have `history(path)` and `versionText(version)`. GitHub: the commits API filtered by
+  path, text by GraphQL `object(expression: "sha:path")`. Desktop git mode: `git log --follow`;
+  folder mode: `Snapshots` taken before each `PUT /api/file`, stored under the data folder
+  (`~/.local/share/nosk/history/<vault hash>/`), never in the vault. Restore is a normal save.
 - **CSP** in `index.html` forbids inline/eval scripts; keep scripts in files.
 - **Deploy**: `frontend/scripts/collect-site.sh` copies an explicit file list (used by
   `.github/workflows/pages.yml` and the desktop packages); add new shell files there and to

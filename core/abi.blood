@@ -619,6 +619,23 @@ pub fn c_query(handle: u64, blob: [u8], mut out: [u8]) -> i64 {
     finish(f.buf.view_of(), mut out)
 }
 
+// ---------------------------------------------------------------- history
+
+/// What changed between two versions. Fields in: [old, new]. Fields out: per line, [op
+/// (" ", "-", "+" or "~"), text, lines skipped (for "~")].
+@export("nosk_line_diff")
+pub fn c_line_diff(blob: [u8], context: u32, mut out: [u8]) -> i64 {
+    let .Some(a) = read_fields(blob) else { return BAD_UTF8 }
+    if a.len() != 2 { return BAD_UTF8 }
+    let f = Fields.new()
+    for l in nosk.merge.line_diff(a[0], a[1], context.to_u64()) {
+        f.str(std.text.from_scalar(l.op.to_u32()))
+        f.str(l.text)
+        f.u64(l.skipped)
+    }
+    finish(f.buf.view_of(), mut out)
+}
+
 // ---------------------------------------------------------------- data
 
 /// A CSV/TSV file as a table. Fields in: [text, path (for .tsv)]. Fields out: [error, column

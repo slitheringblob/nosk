@@ -1,0 +1,78 @@
+namespace desk.history
+
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, desk.vault.Refused } {
+    let _ = desk.vault.write(root, path, std.bytes.of_str(text))?
+}
+
+priv fn git(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let out = desk.git.run(root, args, GIT_NS)?
+    assert out.status is .Code { code: 0 }
+}
+
+test "the log parser reads each commit and the file's name in it" {
+    let log = "\u{1e}aaaa\u{1f}2026-12-27T10:00:00+00:00\u{1f}Lee\u{1f}rename\n\nNotes/New.md\n\u{1e}bbbb\u{1f}2026-12-26T09:00:00+00:00\u{1f}Lee\u{1f}first\n\nOld.md\n"
+    let v = parse_log(log, "Notes/New.md")
+    assert v.len() == 2
+    assert v[0] == Version { id: "aaaa", date: "2026-12-27T10:00:00+00:00", author: "Lee", message: "rename", path: "Notes/New.md" }
+    assert v[1].path == "Old.md"
+}
+
+test "only full shas are asked of git" {
+    assert is_sha("0123456789abcdef0123456789abcdef01234567")
+    assert !is_sha("HEAD")
+    assert !is_sha("0123456789abcdef0123456789abcdef0123456")
+    assert !is_sha("--output=/tmp/x0123456789abcdef012345678")
+}
+
+test "git history follows a rename and returns old text" {
+    provide { std.sys.Host } {
+        let root = "/tmp/nosk-history-git-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(root)?
+        git(root, ["init", "-q", "-b", "main"])?
+        git(root, ["config", "user.name", "Test"])?
+        git(root, ["config", "user.email", "test@example.com"])?
+        put(root, "Old.md", "first\n")?
+        git(root, ["add", "-A"])?
+        git(root, ["commit", "-q", "-m", "first"])?
+        put(root, "Old.md", "first\nsecond\n")?
+        git(root, ["commit", "-q", "-am", "second"])?
+        git(root, ["mv", "Old.md", "New.md"])?
+        git(root, ["commit", "-q", "-m", "rename"])?
+        let v = git_versions(root, "New.md")
+        assert v.len() == 3
+        assert v[0].message == "rename" && v[0].path == "New.md"
+        assert v[2].message == "first" && v[2].path == "Old.md"
+        assert git_text(root, v[2].id, v[2].path) == .Some("first\n")
+        assert git_text(root, "HEAD", "New.md") == .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "folder snapshots: one per gap, newest first, readable, and they follow a move" {
+    provide { std.sys.Host } {
+        let top = "/tmp/nosk-history-snap-${std.sys.Clock.now()}"
+        let root = "${top}/vault"
+        let data = "${top}/data"
+        std.sys.Fs.make_dir_all(root)?
+        let snaps = Snapshots { data_dir: data, root: root.clone() }
+        put(root, "Plan.md", "v1\n")?
+        snaps.take("Plan.md", 1_000_000)
+        put(root, "Plan.md", "v2\n")?
+        // Within ten minutes: no second snapshot.
+        snaps.take("Plan.md", 1_000_000 + 60_000)
+        put(root, "Plan.md", "v3\n")?
+        snaps.take("Plan.md", 1_000_000 + SNAPSHOT_GAP_MS + 1)
+        let v = snaps.list("Plan.md")
+        assert v.len() == 2
+        assert snaps.text("Plan.md", v[0].id) == .Some("v3\n")
+        assert snaps.text("Plan.md", v[1].id) == .Some("v1\n")
+        assert snaps.text("Plan.md", "../../x") == .None
+        // Binary files and missing files are skipped.
+        snaps.take("missing.md", 5)
+        assert snaps.list("missing.md").is_empty()
+        assert snaps.moved("Plan.md", "Projects/Plan.md")
+        assert snaps.list("Projects/Plan.md").len() == 2
+        assert snaps.list("Plan.md").is_empty()
+        std.sys.Fs.remove_tree(top)?
+    }
+}

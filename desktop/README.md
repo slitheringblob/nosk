@@ -99,6 +99,15 @@ Only this user, on this machine, can use the API:
 - `~/.local/share/nosk/browser`: the window's browser profile (`~/snap/<browser>/common/nosk` for
   a snap browser).
 
+## History
+
+`GET /api/history?path=` lists a file's earlier versions and `GET /api/version?path=&id=` returns
+one. In git mode they are the file's commits (`git log --follow`, so renames are followed). In
+folder mode nosk keeps its own snapshots: before a save replaces a note or text file, its old
+text is copied to `~/.local/share/nosk/history/<vault hash>/<path>.versions/<unix ms>.snap`, at
+most once every 10 minutes per file, keeping the newest 100. Snapshots move with a renamed file
+and are never written inside the vault.
+
 ## Development
 
 ```bash

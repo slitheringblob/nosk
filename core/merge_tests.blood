@@ -64,3 +64,15 @@ test "git_blob_sha matches git hash-object" {
     assert git_blob_sha(std.bytes.of_str("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a"
     assert git_blob_sha(std.bytes.of_str("")) == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 }
+
+test "a line diff keeps context around changes and folds the rest" {
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\n"
+    let new = "a\nb\nc\nD\ne\nf\ng\nh\ni\n"
+    let d = nosk.merge.line_diff(old, new, 1)
+    let ops = ""
+    for l in d { ops.push(std.text.from_scalar(l.op.to_u32())) }
+    assert ops == "~ -+ ~ + "
+    assert d[0].skipped == 2
+    assert d[2].text == "d" && d[3].text == "D"
+    assert nosk.merge.line_diff("same\n", "same\n", 3).len() == 1
+}

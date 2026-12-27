@@ -466,6 +466,15 @@ export class VaultSync extends Emitter {
     }
 
     /** All files as the user sees them (GitHub plus local edits). */
+    /** Earlier versions of `path`: its commits on the branch, newest first. */
+    history(path) {
+        return this.github.fileHistory(this.branch, path);
+    }
+
+    versionText(version) {
+        return this.github.textAt(version.id, version.path);
+    }
+
     files() {
         return this.store.view();
     }

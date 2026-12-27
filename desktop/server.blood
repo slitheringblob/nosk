@@ -30,6 +30,8 @@ pub struct State {
     pub port: u16,
     pub home: str,
     pub config_path: str,
+    /// nosk's data folder (snapshots for folder-mode history live under it).
+    pub data_dir: str = "",
     pub settings: Settings,
     /// The open vault's folder, "" when none is open.
     pub root: str = "",
@@ -230,8 +232,24 @@ priv fn vault_api(mut s: State, method: http.Method, path: str, q: str, req: htt
         }
         (.Get, "/api/changes") => http.Response.json(200u16, changes(s, std.num.parse_u64(query_value(q, "since") ?? "0") ?? 0))
         (.Get, "/api/git") => http.Response.json(200u16, desk.git.info(s.root))
+        (.Get, "/api/history") => {
+            let rel = vault_path(q)?
+            let versions = if s.mode == "git" { desk.history.git_versions(s.root, rel) } else { snapshots(s).list(rel) }
+            http.Response.json(200u16, HistoryOut { mode: s.mode.clone(), versions }).with_header("Cache-Control", "no-store")
+        }
+        (.Get, "/api/version") => {
+            let rel = vault_path(q)?
+            let id = query_value(q, "id") ?? ""
+            let text = if s.mode == "git" { desk.history.git_text(s.root, id, rel) } else { snapshots(s).text(rel, id) }
+            match text {
+                .Some(t) => http.Response.text(200u16, t).with_header("Cache-Control", "no-store")
+                .None => error(404u16, "That version of ${rel} isn't there.")
+            }
+        }
         (.Put, "/api/file") => {
             let rel = vault_path(q)?
+            // Folder mode has no git history, so keep the text this save replaces.
+            if s.mode != "git" { snapshots(s).take(rel, std.sys.Clock.wall().ns / 1_000_000) }
             let entry = desk.vault.write(s.root, rel, std.slice.to_vec(req.body_bytes()))?
             record(mut s, entry.clone())
             http.Response.json(200u16, WriteOut { version: s.version, entry })
@@ -248,6 +266,7 @@ priv fn vault_api(mut s: State, method: http.Method, path: str, q: str, req: htt
                 let from = desk.paths.clean(m.from) ?? fail desk.vault.Refused { reason: "Not a vault path: ${m.from}" }
                 let to = desk.paths.clean(m.to) ?? fail desk.vault.Refused { reason: "Not a vault path: ${m.to}" }
                 desk.vault.rename(s.root, from, to)?
+                let _ = snapshots(s).moved(from, to)
                 forget(mut s, from)
                 touch(mut s, to)
             }
@@ -265,6 +284,16 @@ priv fn vault_api(mut s: State, method: http.Method, path: str, q: str, req: htt
         }
         _ => error(404u16, "No such call: ${path}")
     }
+}
+
+@derive(std.Json)
+priv struct HistoryOut {
+    mode: str,
+    versions: Vec<desk.history.Version>,
+}
+
+priv fn snapshots(s: State) -> desk.history.Snapshots {
+    desk.history.Snapshots { data_dir: s.data_dir.clone(), root: s.root.clone() }
 }
 
 priv fn vault_path(q: str) -> str fails { desk.vault.Refused } {

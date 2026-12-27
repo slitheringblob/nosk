@@ -73,6 +73,29 @@ export class LocalApi {
         return this.call('GET', 'files');
     }
 
+    /** A file's earlier versions: { mode, versions: [{ id, date, author, message, path }] }. */
+    history(path) {
+        return this.call('GET', 'history', { query: { path } });
+    }
+
+    /** The text of one earlier version. */
+    async version(path, id) {
+        let response;
+        try {
+            response = await this.fetch(`${this.base}api/version?${new URLSearchParams({ path, id })}`, {
+                headers: { 'X-Nosk': '1' },
+                credentials: 'same-origin',
+            });
+        } catch {
+            throw new LocalError(0, "nosk isn't running. Open it again from your app launcher.");
+        }
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new LocalError(response.status, data.error || `${response.status} ${response.statusText}`);
+        }
+        return response.text();
+    }
+
     changes(since) {
         return this.call('GET', 'changes', { query: { since } });
     }
@@ -206,6 +229,23 @@ export class LocalSync extends Emitter {
 
     async pulledAt() {
         return this.lastPull || null;
+    }
+
+    /** Earlier versions, newest first: git commits, or nosk's snapshots in folder mode. */
+    async history(path) {
+        const { versions = [] } = await this.api.history(path);
+        return versions.map((v) => ({
+            id: v.id,
+            // Snapshots are named by unix ms; commits carry ISO dates.
+            date: /^\d+$/.test(v.date) ? new Date(Number(v.date)) : new Date(v.date),
+            author: v.author || '',
+            message: v.message || '',
+            path: v.path || path,
+        }));
+    }
+
+    versionText(version) {
+        return this.api.version(version.path, version.id);
     }
 
     async text(path) {

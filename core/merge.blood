@@ -105,3 +105,49 @@ pub fn git_blob_sha(content: [u8]) -> str {
     for byte in h.finish() { digest.push(byte) }
     std.text.to_hex(digest)
 }
+
+/// One line of a diff for showing: `op` is ' ' (both), '-' (only in the old text), '+' (only in
+/// the new) or '~' (`skipped` unchanged lines left out between changes).
+@derive(Eq, Show)
+pub struct DiffLine {
+    pub op: u8
+    pub text: str
+    pub skipped: u64 = 0
+}
+
+/// What changed from `old` to `new`, line by line, keeping `context` unchanged lines around
+/// each change and folding longer unchanged runs into one '~' line.
+pub fn line_diff(old: str, new: str, context: u64) -> Vec<DiffLine> {
+    let a = old.split("\n")
+    let b = new.split("\n")
+    let all: Vec<DiffLine> = []
+    for e in diff.diff_lines(line_bytes(a), line_bytes(b)) {
+        match e.op {
+            .Equal => { for k in 0..e.a_len { all.push(DiffLine { op: ' ', text: a[e.a_start + k].clone() }) } }
+            .Delete => { for k in 0..e.a_len { all.push(DiffLine { op: '-', text: a[e.a_start + k].clone() }) } }
+            .Insert => { for k in 0..e.b_len { all.push(DiffLine { op: '+', text: b[e.b_start + k].clone() }) } }
+        }
+    }
+    // Keep lines within `context` of a change.
+    let n = all.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if all[i].op == ' ' { continue }
+        let lo = if i > context { i - context } else { 0 }
+        let hi = std.num.min(n, i + context + 1)
+        for j in lo..hi { keep[j] = true }
+    }
+    let out: Vec<DiffLine> = []
+    let i: u64 = 0
+    while i < n {
+        if keep[i] {
+            out.push(all[i].clone())
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && !keep[i] { i += 1 }
+        out.push(DiffLine { op: '~', text: "", skipped: i - start })
+    }
+    out
+}
